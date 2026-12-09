@@ -1229,6 +1229,11 @@ static void systemCoreWriteStatus(JsonWriterArduino &jw) {
   jw.u32("otaAttempt", otaAttempt);
   jw.u32("otaBytes", otaBytes);
   jw.u32("otaTotal", otaTotal);
+  jw.boolean("fastBootUsed", fastBootUsed);
+  jw.boolean("fastBootSnapshotReady", fastBootSnapshotReady);
+  jw.boolean("fastBootDirty", __atomic_load_n(&fastBootDirty, __ATOMIC_ACQUIRE));
+  jw.u32("fastBootLoadUs", fastBootLoadUs);
+  jw.u32("bootCanReadyMs", bootCanReadyMs);
 }
 
 static void systemWirelessWriteStatus(JsonWriterArduino &jw) {
@@ -3728,6 +3733,7 @@ static void httpProfileSelect() {
     server.send(500, "application/json", "{\"ok\":false,\"error\":\"profile NVS write failed\"}");
     return;
   }
+  (void)fastBootInvalidate();
   server.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
   delay(300);
   restartP4CanSafely();
@@ -4147,6 +4153,7 @@ static void httpResetFirmwareSettings() {
   autoBlinkerNoaSessionResetPure(autoBlinkerNoaSessionState);
   autoBlinkerCancelPauseResetPure(autoBlinkerCancelPauseState);
   portEXIT_CRITICAL(&blinkAMux);
+  (void)fastBootInvalidate();
   server.send(200, "application/json", "{\"ok\":true,\"rebooting\":true,\"profilePreserved\":true,\"blePreserved\":true}");
   delay(300);
   restartP4CanSafely();
@@ -4177,10 +4184,58 @@ static void httpCanHardReinit() {
   server.send(202, "application/json", "{\"ok\":true,\"action\":\"hard-can-reinit-requested\"}");
 }
 
+static void httpFastBootStatus() {
+  String j;
+  j.reserve(256);
+  JsonWriterArduino jw(j);
+  jw.boolean("ok", true);
+  jw.boolean("fastBootUsed", fastBootUsed);
+  jw.boolean("snapshotReady", fastBootSnapshotReady);
+  jw.boolean("dirty", __atomic_load_n(&fastBootDirty, __ATOMIC_ACQUIRE));
+  jw.u32("loadUs", fastBootLoadUs);
+  jw.u32("bootCanReadyMs", bootCanReadyMs);
+  jw.u32("snapshotBytes", (uint32_t)sizeof(FastBootSnapshot));
+  jw.finish();
+  server.send(200, "application/json", j);
+}
+
+static void httpFastBootSave() {
+  if (vehicleProfileSetupMode || vehicleProfileNvsError || !p4CanGpioValid) {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"not available in setup or gpio-fault mode\"}");
+    return;
+  }
+  const bool ok = fastBootSaveCurrent();
+  String j;
+  j.reserve(192);
+  JsonWriterArduino jw(j);
+  jw.boolean("ok", ok);
+  jw.boolean("snapshotReady", fastBootSnapshotReady);
+  jw.u32("snapshotBytes", (uint32_t)sizeof(FastBootSnapshot));
+  jw.finish();
+  server.send(ok ? 200 : 500, "application/json", j);
+}
+
+static void httpFastBootClear() {
+  const bool ok = fastBootInvalidate();
+  server.send(ok ? 200 : 500, "application/json",
+              ok ? "{\"ok\":true,\"snapshotReady\":false}"
+                 : "{\"ok\":false,\"error\":\"fastboot clear failed\"}");
+}
+
+static void fastBootOnPost(const char *uri, void (*fn)()) {
+  server.on(uri, HTTP_POST, [fn]() {
+    fn();
+    fastBootMarkDirty();
+  });
+}
+
 static void httpRebootP4Can() {
   if (!prepareCanForMaintenance()) {
     server.send(503, "application/json", "{\"ok\":false,\"error\":\"CAN stop not confirmed; retry reboot\"}");
     return;
+  }
+  if (__atomic_load_n(&fastBootDirty, __ATOMIC_ACQUIRE)) {
+    (void)fastBootSaveCurrent();
   }
   server.send(200, "application/json", "{\"ok\":true,\"action\":\"rebooting\"}");
   delay(250);
@@ -6581,8 +6636,11 @@ static void webTask(void *arg) {
   server.on("/api/system/factory-reset", HTTP_POST, httpFactoryReset);
   server.on("/api/system/reset-nvs-keep-ble", HTTP_POST, httpResetNvsPreserveS3xyBle);
   server.on("/api/system/reboot", HTTP_POST, httpRebootP4Can);
+  server.on("/api/system/fastboot", HTTP_GET, httpFastBootStatus);
+  server.on("/api/system/fastboot/save", HTTP_POST, httpFastBootSave);
+  server.on("/api/system/fastboot/clear", HTTP_POST, httpFastBootClear);
   server.on("/api/system/can-gpio", HTTP_GET, httpCanGpioStatus);
-  server.on("/api/system/can-gpio", HTTP_POST, httpCanGpioSet);
+  fastBootOnPost("/api/system/can-gpio", httpCanGpioSet);
   server.on("/api/wifi/status", HTTP_GET, httpWifiStatus);
   server.on("/api/wifi/apply", HTTP_POST, httpWifiApply);
   server.on("/api/ota/status", HTTP_GET, httpOtaStatus);
@@ -6590,82 +6648,82 @@ static void webTask(void *arg) {
 
   if (!vehicleProfileSetupMode && !vehicleProfileNvsError) {
     server.on("/api/lighting/stats",HTTP_GET,httpLightingStats);
-    server.on("/api/lighting/update",HTTP_POST,httpLightingUpdate);
+    fastBootOnPost("/api/lighting/update",httpLightingUpdate);
     server.on("/api/service-mode/stats",HTTP_GET,httpServiceSettingsStats);
     server.on("/api/service-mode/enter",HTTP_POST,httpServiceSettingsEnter);
-    server.on("/api/service-mode/restore",HTTP_POST,httpServiceSettingsRestore);
+    fastBootOnPost("/api/service-mode/restore",httpServiceSettingsRestore);
     server.on("/api/smartshift/stats",HTTP_GET,httpGearShiftStatus);
-    server.on("/api/smartshift/update",HTTP_POST,httpGearShiftConfig);
+    fastBootOnPost("/api/smartshift/update",httpGearShiftConfig);
     server.on("/api/fsd/stats", HTTP_GET, httpFsdSettingsStats);
-    server.on("/api/fsd/update", HTTP_POST, httpFsdSettingsUpdate);
+    fastBootOnPost("/api/fsd/update", httpFsdSettingsUpdate);
     server.on("/api/snapshot", HTTP_GET, httpSnapshot);
     if (activeProfileNagSupported()) {
       server.on("/api/nag/config", HTTP_GET, httpNagConfig);
       server.on("/api/nag/stats", HTTP_GET, httpNagStats);
-      server.on("/api/nag/mode", HTTP_POST, httpNagSetMode);
-    server.on("/api/nag/h-variant", HTTP_POST, httpNagSetHumanVariant);
-      server.on("/api/nag/update", HTTP_POST, httpNagUpdate);
-      server.on("/api/nag/reset", HTTP_POST, httpNagReset);
+      fastBootOnPost("/api/nag/mode", httpNagSetMode);
+    fastBootOnPost("/api/nag/h-variant", httpNagSetHumanVariant);
+      fastBootOnPost("/api/nag/update", httpNagUpdate);
+      fastBootOnPost("/api/nag/reset", httpNagReset);
     }
     server.on("/api/driver-monitoring/config", HTTP_GET,
               httpDriverMonitoringControlConfig);
-    server.on("/api/driver-monitoring/config", HTTP_POST,
-              httpDriverMonitoringControlUpdate);
+    fastBootOnPost("/api/driver-monitoring/config",
+                   httpDriverMonitoringControlUpdate);
     server.on("/api/continuous-ap/config", HTTP_GET, httpContinuousApControlConfig);
-    server.on("/api/continuous-ap/config", HTTP_POST, httpContinuousApControlUpdate);
+    fastBootOnPost("/api/continuous-ap/config", httpContinuousApControlUpdate);
     server.on("/api/isa-suppression/config", HTTP_GET,
               httpIsaSuppressionControlConfig);
-    server.on("/api/isa-suppression/config", HTTP_POST,
-              httpIsaSuppressionControlUpdate);
+    fastBootOnPost("/api/isa-suppression/config",
+                   httpIsaSuppressionControlUpdate);
     server.on("/api/summon/stats", HTTP_GET, httpSummonStats);
-    server.on("/api/summon/tlssc-enable", HTTP_POST, httpSummonTlsscEnable);
-    server.on("/api/summon/tlssc-disable", HTTP_POST, httpSummonTlsscDisable);
-    server.on("/api/summon/tlssc-highway-gate", HTTP_POST, httpSummonTlsscHighwayGate);
-    server.on("/api/summon/tlssc-noa-block", HTTP_POST, httpSummonTlsscNoaBlock);
+    fastBootOnPost("/api/summon/tlssc-enable", httpSummonTlsscEnable);
+    fastBootOnPost("/api/summon/tlssc-disable", httpSummonTlsscDisable);
+    fastBootOnPost("/api/summon/tlssc-highway-gate", httpSummonTlsscHighwayGate);
+    fastBootOnPost("/api/summon/tlssc-noa-block", httpSummonTlsscNoaBlock);
     server.on("/api/blinkA/stats", HTTP_GET, httpBlinkAStats);
-    server.on("/api/blinkA/enable", HTTP_POST, httpBlinkAEnable);
-    server.on("/api/blinkA/disable", HTTP_POST, httpBlinkADisable);
-    server.on("/api/blinkA/delay", HTTP_POST, httpBlinkADelay);
-    server.on("/api/blinkA/timing", HTTP_POST, httpBlinkATiming);
-    server.on("/api/blinkA/tx-mode", HTTP_POST, httpBlinkATxMode);
+    fastBootOnPost("/api/blinkA/enable", httpBlinkAEnable);
+    fastBootOnPost("/api/blinkA/disable", httpBlinkADisable);
+    fastBootOnPost("/api/blinkA/delay", httpBlinkADelay);
+    fastBootOnPost("/api/blinkA/timing", httpBlinkATiming);
+    fastBootOnPost("/api/blinkA/tx-mode", httpBlinkATxMode);
     server.on("/api/lab/driver-window/stats", HTTP_GET, httpDriverWindowLabStats);
     server.on("/api/lab/driver-window/open", HTTP_POST, httpDriverWindowLabOpen);
     server.on("/api/lab/summon-heartbeat/stats", HTTP_GET,
               httpSummonHeartbeatOverrideStats);
-    server.on("/api/lab/summon-heartbeat/update", HTTP_POST,
-              httpSummonHeartbeatOverrideUpdate);
+    fastBootOnPost("/api/lab/summon-heartbeat/update",
+                   httpSummonHeartbeatOverrideUpdate);
     server.on("/api/features/status", HTTP_GET, httpFeatureStatus);
-    server.on("/api/features/lab", HTTP_POST, httpFeatureLab);
-    server.on("/api/features/preheat", HTTP_POST, httpFeaturePreheat);
+    fastBootOnPost("/api/features/lab", httpFeatureLab);
+    fastBootOnPost("/api/features/preheat", httpFeaturePreheat);
     server.on("/api/preheat/stats", HTTP_GET, httpPreheatStats);
-    server.on("/api/preheat/set", HTTP_POST, httpPreheatSet);
-    server.on("/api/features/door-cancel", HTTP_POST, httpFeatureDoorCancel);
-    server.on("/api/features/ap-drive-profile", HTTP_POST, httpFeatureApDriveProfile);
-    server.on("/api/features/s3xy", HTTP_POST, httpFeatureS3xy);
+    fastBootOnPost("/api/preheat/set", httpPreheatSet);
+    fastBootOnPost("/api/features/door-cancel", httpFeatureDoorCancel);
+    fastBootOnPost("/api/features/ap-drive-profile", httpFeatureApDriveProfile);
+    fastBootOnPost("/api/features/s3xy", httpFeatureS3xy);
     server.on("/api/das/stats", HTTP_GET, httpDasTelemetryStats);
     server.on("/api/r79/stats", HTTP_GET, httpR79Stats);
     server.on("/api/r79/timing/status", HTTP_GET, httpP4R79TimingStatus);
     server.on("/api/r79/timing/start", HTTP_POST, httpP4R79TimingStart);
     server.on("/api/r79/timing/stop", HTTP_POST, httpP4R79TimingStop);
     server.on("/api/r79/timing/csv", HTTP_GET, httpP4R79TimingCsv);
-    server.on("/api/r79/update", HTTP_POST, httpR79Update);
+    fastBootOnPost("/api/r79/update", httpR79Update);
     server.on("/api/r79/ap-control/stats", HTTP_GET, httpR79ApControlStats);
-    server.on("/api/r79/ap-control/update", HTTP_POST, httpR79ApControlUpdate);
+    fastBootOnPost("/api/r79/ap-control/update", httpR79ApControlUpdate);
     server.on("/api/nag/h-profile/stats", HTTP_GET, httpNagHumanProfileStats);
-    server.on("/api/nag/h-profile/update", HTTP_POST, httpNagHumanProfileUpdate);
-    server.on("/api/nag/h-profile/reset", HTTP_POST, httpNagHumanProfileReset);
+    fastBootOnPost("/api/nag/h-profile/update", httpNagHumanProfileUpdate);
+    fastBootOnPost("/api/nag/h-profile/reset", httpNagHumanProfileReset);
     server.on("/api/ulc/stats", HTTP_GET, httpUlcStats);
-    server.on("/api/ulc/update", HTTP_POST, httpUlcUpdate);
+    fastBootOnPost("/api/ulc/update", httpUlcUpdate);
     server.on("/api/lab/auto-lane-change/stats", HTTP_GET, httpAutoLaneChangeLabStats);
-    server.on("/api/lab/auto-lane-change/update", HTTP_POST, httpAutoLaneChangeLabUpdate);
+    fastBootOnPost("/api/lab/auto-lane-change/update", httpAutoLaneChangeLabUpdate);
     server.on("/api/vision-control/stats", HTTP_GET, httpVisionControlStats);
-    server.on("/api/vision-control/update", HTTP_POST, httpVisionControlUpdate);
+    fastBootOnPost("/api/vision-control/update", httpVisionControlUpdate);
     server.on("/api/lab/vision-control/stats", HTTP_GET, httpVisionControlStats);
-    server.on("/api/lab/vision-control/update", HTTP_POST, httpVisionControlUpdate);
+    fastBootOnPost("/api/lab/vision-control/update", httpVisionControlUpdate);
     server.on("/api/country/stats", HTTP_GET, httpCountryOverrideStats);
-    server.on("/api/country/update", HTTP_POST, httpCountryOverrideUpdate);
+    fastBootOnPost("/api/country/update", httpCountryOverrideUpdate);
     server.on("/api/lab/country/stats", HTTP_GET, httpCountryOverrideStats);
-    server.on("/api/lab/country/update", HTTP_POST, httpCountryOverrideUpdate);
+    fastBootOnPost("/api/lab/country/update", httpCountryOverrideUpdate);
     server.on("/api/researchcapture/stats", HTTP_GET, httpResearchCaptureStats);
     server.on("/api/researchcapture/start", HTTP_POST, httpResearchCaptureStart);
     server.on("/api/researchcapture/labels", HTTP_POST, httpResearchCaptureLabels);
@@ -6688,21 +6746,21 @@ static void webTask(void *arg) {
     server.on("/api/system/reinit-can", HTTP_POST, httpCanHardReinit);
     server.on("/api/system/reset-settings", HTTP_POST, httpResetFirmwareSettings);
     server.on("/api/s3xy/stats", HTTP_GET, httpS3xyStats);
-    server.on("/api/s3xy/bluetooth-enable", HTTP_POST, httpS3xyBluetoothEnable);
-    server.on("/api/s3xy/bluetooth-disable", HTTP_POST, httpS3xyBluetoothDisable);
-    server.on("/api/s3xy/reset-all", HTTP_POST, httpS3xyResetAllBluetooth);
+    fastBootOnPost("/api/s3xy/bluetooth-enable", httpS3xyBluetoothEnable);
+    fastBootOnPost("/api/s3xy/bluetooth-disable", httpS3xyBluetoothDisable);
+    fastBootOnPost("/api/s3xy/reset-all", httpS3xyResetAllBluetooth);
     server.on("/api/s3xy/scan", HTTP_POST, httpS3xyScan);
-    server.on("/api/s3xy/pair", HTTP_POST, httpS3xyPair);
+    fastBootOnPost("/api/s3xy/pair", httpS3xyPair);
     server.on("/api/s3xy/device/connect", HTTP_POST, httpS3xyDeviceConnect);
     server.on("/api/s3xy/device/disconnect", HTTP_POST, httpS3xyDeviceDisconnect);
-    server.on("/api/s3xy/device/forget", HTTP_POST, httpS3xyDeviceForget);
+    fastBootOnPost("/api/s3xy/device/forget", httpS3xyDeviceForget);
     server.on("/api/s3xy/device/handshake", HTTP_POST, httpS3xyDeviceHandshake);
-    server.on("/api/s3xy/device/rename", HTTP_POST, httpS3xyDeviceRename);
-    server.on("/api/s3xy/device/action", HTTP_POST, httpS3xyDeviceAction);
-    server.on("/api/s3xy/device/auto", HTTP_POST, httpS3xyDeviceAuto);
-    server.on("/api/s3xy/auto-enable", HTTP_POST, httpS3xyAutoEnable);
-    server.on("/api/s3xy/auto-disable", HTTP_POST, httpS3xyAutoDisable);
-    server.on("/api/s3xy/clear", HTTP_POST, httpS3xyClear);
+    fastBootOnPost("/api/s3xy/device/rename", httpS3xyDeviceRename);
+    fastBootOnPost("/api/s3xy/device/action", httpS3xyDeviceAction);
+    fastBootOnPost("/api/s3xy/device/auto", httpS3xyDeviceAuto);
+    fastBootOnPost("/api/s3xy/auto-enable", httpS3xyAutoEnable);
+    fastBootOnPost("/api/s3xy/auto-disable", httpS3xyAutoDisable);
+    fastBootOnPost("/api/s3xy/clear", httpS3xyClear);
     server.on("/api/s3xy/log.csv", HTTP_GET, httpS3xyLogCsv);
   }
   server.begin();
@@ -6712,6 +6770,7 @@ static void webTask(void *arg) {
     p4R79TimingDriverPoll();
     researchCaptureService();
     preheatSettingsService();
+    fastBootService();
     webBeat++;
     vTaskDelay(1);
   }
