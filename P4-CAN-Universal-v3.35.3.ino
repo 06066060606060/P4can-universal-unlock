@@ -95,6 +95,7 @@
 #include "continuous_ap_runtime.h"
 #include "preheat_runtime.h"
 #include "lighting/lighting_runtime.h"
+#include "fast_boot_runtime.h"
 #include "web_api.h"
 #include "can_runtime.h"
 #include "can_usb_logger_task.h"
@@ -105,12 +106,10 @@ void setup() {
   canDiagInit(diagnosticBootId);
   bootTime = millis();
   Serial.begin(115200);
+#if P4CAN_SERIAL_DIAGNOSTICS
   delay(300);
-  if (!p4NetworkPrepare())
-    Serial.println("[P4-CAN WiFi] HOSTED_PINS_FAILED: WiFi/BLE initialization blocked");
-  canUsbLoadMode();
+#endif
   setCanTxAdministrativeHold(false);
-  delay(100); // Boot settle retained for behavior compatibility; CAN startup is not held here
 
   rtcBootCount++;
 #if P4CAN_SERIAL_DIAGNOSTICS
@@ -127,6 +126,7 @@ void setup() {
   // NVS init. Universal v3.x never auto-erases a configured profile because of an
   // initialization error. An explicit first-Universal migration or Factory
   // Reset is the only path that erases the full NVS partition.
+  bool loadedViaFastBoot = false;
   esp_err_t err = nvs_flash_init();
   if (err != ESP_OK) {
     vehicleProfileNvsError = true;
@@ -153,43 +153,51 @@ void setup() {
       }
       vehicleProfileSetupMode = true;
     } else {
-      CheckedPreferences profileProbe;
-      bool universalInitialized = false;
-      uint8_t storedProfile = VEHICLE_PROFILE_NONE;
-      const bool profileProbeOpened =
-          profileProbe.begin(VEHICLE_PROFILE_NAMESPACE, true);
-      if (profileProbeOpened) {
-        universalInitialized = profileProbe.getBool(VEHICLE_UNIVERSAL_INIT_KEY, false);
-        storedProfile = profileProbe.getUChar(VEHICLE_PROFILE_KEY, VEHICLE_PROFILE_NONE);
-        vehicleProfileMigrationNotice = profileProbe.getBool(VEHICLE_MIGRATION_NOTICE_KEY, false);
-      }
-      const bool profileProbeReadOk = profileProbeOpened && profileProbe.ok();
-      profileProbe.end();
-
-      if (!profileProbeReadOk) {
-        vehicleProfileNvsError = true;
-        vehicleProfileSetupMode = true;
-        P4CAN_SERIAL_PRINTLN("Vehicle profile read failed -> SAFE SETUP MODE, preserving NVS");
-      } else if (!vehicleProfileValid(storedProfile)) {
-        if (!universalInitialized) {
-          P4CAN_SERIAL_PRINTLN("Universal first boot: erasing previous NVS configuration...");
-          if (P4_CAN_DIAG_NVS_WRITE(5, nvs_flash_erase()) == ESP_OK && nvs_flash_init() == ESP_OK &&
-              vehicleProfileWriteBootstrapMarker(true)) {
-            vehicleProfileMigrationNotice = true;
-          } else {
-            vehicleProfileNvsError = true;
-            P4CAN_SERIAL_PRINTLN("Universal migration erase/re-init failed -> SAFE SETUP MODE");
-          }
+      // Fast-boot path: load the single CRC-verified configuration snapshot in one
+      // NVS read so CAN forwarding starts with minimal cold-boot latency.
+      loadedViaFastBoot = fastBootTryLoad();
+      if (!loadedViaFastBoot) {
+        canUsbLoadMode();
+        CheckedPreferences profileProbe;
+        bool universalInitialized = false;
+        uint8_t storedProfile = VEHICLE_PROFILE_NONE;
+        const bool profileProbeOpened =
+            profileProbe.begin(VEHICLE_PROFILE_NAMESPACE, true);
+        if (profileProbeOpened) {
+          universalInitialized = profileProbe.getBool(VEHICLE_UNIVERSAL_INIT_KEY, false);
+          storedProfile = profileProbe.getUChar(VEHICLE_PROFILE_KEY, VEHICLE_PROFILE_NONE);
+          vehicleProfileMigrationNotice = profileProbe.getBool(VEHICLE_MIGRATION_NOTICE_KEY, false);
         }
-        vehicleProfileSetupMode = true;
-      } else if (!vehicleProfileLoadFromNvs()) {
-        vehicleProfileSetupMode = true;
-        P4CAN_SERIAL_PRINTLN("Vehicle profile invalid/incomplete -> SAFE SETUP MODE");
+        const bool profileProbeReadOk = profileProbeOpened && profileProbe.ok();
+        profileProbe.end();
+
+        if (!profileProbeReadOk) {
+          vehicleProfileNvsError = true;
+          vehicleProfileSetupMode = true;
+          P4CAN_SERIAL_PRINTLN("Vehicle profile read failed -> SAFE SETUP MODE, preserving NVS");
+        } else if (!vehicleProfileValid(storedProfile)) {
+          if (!universalInitialized) {
+            P4CAN_SERIAL_PRINTLN("Universal first boot: erasing previous NVS configuration...");
+            if (P4_CAN_DIAG_NVS_WRITE(5, nvs_flash_erase()) == ESP_OK && nvs_flash_init() == ESP_OK &&
+                vehicleProfileWriteBootstrapMarker(true)) {
+              vehicleProfileMigrationNotice = true;
+            } else {
+              vehicleProfileNvsError = true;
+              P4CAN_SERIAL_PRINTLN("Universal migration erase/re-init failed -> SAFE SETUP MODE");
+            }
+          }
+          vehicleProfileSetupMode = true;
+        } else if (!vehicleProfileLoadFromNvs()) {
+          vehicleProfileSetupMode = true;
+          P4CAN_SERIAL_PRINTLN("Vehicle profile invalid/incomplete -> SAFE SETUP MODE");
+        }
       }
     }
   }
 
-  (void)p4CanGpioLoadAtBoot();
+  if (!loadedViaFastBoot) {
+    (void)p4CanGpioLoadAtBoot();
+  }
 
   canTxBarrierMutex = xSemaphoreCreateMutex();
   if (!canTxBarrierMutex) {
@@ -204,6 +212,8 @@ void setup() {
     P4CAN_SERIAL_PRINTF("PROFILE SETUP MODE profile=%u nvsError=%s migrationNotice=%s\n",
                   (unsigned)activeVehicleProfile, vehicleProfileNvsError ? "YES" : "NO",
                   vehicleProfileMigrationNotice ? "YES" : "NO");
+    if (!p4NetworkPrepare())
+      Serial.println("[P4-CAN WiFi] HOSTED_PINS_FAILED: WiFi/BLE initialization blocked");
     wifiApBootStart();
     BaseType_t retWeb = xTaskCreatePinnedToCore(webTask, "web", 8192, nullptr, 1, &webTaskHandle, 0);
     if (retWeb != pdPASS) {
@@ -220,28 +230,35 @@ void setup() {
                 activeProfileCanBName(),
                 turnSignalVariantName(activeTurnSignalVariant));
 
-  // Load configs. Universal v3.x starts from a full fresh NVS on first Universal boot,
-  // so only the Universal schema/default interpretation is required here.
-  nvsSchemaRead();
-  (void)(featureConfigMigrateToSchema2() && featureConfigMigrateToSchema3());
-  featureCfgLoad();
-  fsdSettingsLoad();
-  gearShiftConfigLoad();
-  serviceSettingsLoad();
-  lightingSettingsLoad();
-  continuousApControlLoad();
-  nagCfgLoad();
-  summonCfgLoad();
-  ulcCfgLoadAndMigrate();
-  retiredLabSpeedSettingsCleanup();
-  visionControlCfgLoad();
-  autoLaneChangeLabCfgLoadAndMigrate();
-  countryOverrideCfgLoad();
-  r79CfgLoad();
-  s3xyAutoLoadConfig();
-  nvsSchemaFinalize();
-  canBusOffPersistenceLoad();
-  preheatMenuLoad();
+  if (!loadedViaFastBoot) {
+    // Load configs. Universal v3.x starts from a full fresh NVS on first Universal boot,
+    // so only the Universal schema/default interpretation is required here.
+    nvsSchemaRead();
+    (void)(featureConfigMigrateToSchema2() && featureConfigMigrateToSchema3());
+    featureCfgLoad();
+    fsdSettingsLoad();
+    gearShiftConfigLoad();
+    serviceSettingsLoad();
+    lightingSettingsLoad();
+    continuousApControlLoad();
+    nagCfgLoad();
+    summonCfgLoad();
+    ulcCfgLoadAndMigrate();
+    retiredLabSpeedSettingsCleanup();
+    visionControlCfgLoad();
+    autoLaneChangeLabCfgLoadAndMigrate();
+    countryOverrideCfgLoad();
+    r79CfgLoad();
+    s3xyAutoLoadConfig();
+    nvsSchemaFinalize();
+    preheatMenuLoad();
+
+    if (p4CanGpioValid && featureConfigNvsReadOk && featureCfgReadOk &&
+        summonCfgReadOk && ulcCfgReadOk && autoLaneChangeCfgReadOk &&
+        r79CfgReadOk && !nagNvsReadError && gearShiftConfigReadOk) {
+      (void)fastBootSaveCurrent();
+    }
+  }
   if (labMenuEnabled) {
     researchCaptureInit();
     driverMonitorCaptureInit();
@@ -274,6 +291,8 @@ void setup() {
   // remains available to repair wiring; never install CAN/start its tasks or BLE.
   if (!p4CanGpioValid) {
     Serial.printf("[P4-CAN] %s; WiFi/dashboard recovery only\n", p4CanGpioLastError);
+    if (!p4NetworkPrepare())
+      Serial.println("[P4-CAN WiFi] HOSTED_PINS_FAILED: WiFi/BLE initialization blocked");
     wifiApBootStart();
     const BaseType_t retWeb = xTaskCreatePinnedToCore(webTask, "web", 8192, nullptr, 1, &webTaskHandle, 0);
     if (retWeb != pdPASS) restartP4CanSafely();
@@ -310,10 +329,15 @@ void setup() {
     P4CAN_SERIAL_PRINTF("CAN supervisor task creation failed: %d\n", retSup);
     restartP4CanSafely();
   }
+  bootCanReadyMs = (uint32_t)(millis() - bootTime);
 
-  P4CAN_SERIAL_PRINTF("[BOOT] CAN RX tasks started at %lu ms\n", (unsigned long)(millis() - bootTime));
+  P4CAN_SERIAL_PRINTF("[BOOT] CAN RX tasks started at %lu ms (fastBoot=%s)\n",
+                (unsigned long)bootCanReadyMs, loadedViaFastBoot ? "YES" : "NO");
 
-  // Start Wi-Fi/web after the CAN receive path is live.
+  // Non-critical diagnostic history load and Wi-Fi/web/BLE start after CAN is live.
+  canBusOffPersistenceLoad();
+  if (!p4NetworkPrepare())
+    Serial.println("[P4-CAN WiFi] HOSTED_PINS_FAILED: WiFi/BLE initialization blocked");
   wifiApBootStart();
   BaseType_t retWeb = xTaskCreatePinnedToCore(webTask, "web", 8192, nullptr, 1, &webTaskHandle, 0);
   if (retWeb != pdPASS) {
