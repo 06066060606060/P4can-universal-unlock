@@ -45,4 +45,16 @@ int main(){
  passive=true;chinaRestoreEcho(1,0x331,6,data,3,now);assert(sent==n);passive=false;
  writeOk=false;assert(!serviceSettingsSetRestore(false)&&chinaRestoreEnabled);writeOk=true;
  assert(serviceSettingsSetRestore(false));chinaRestoreEcho(1,0x331,6,data,3,now);assert(sent==n);
+ assert(chinaRestoreLastRawValid&&chinaRestoreRxCount>0);
+ const uint8_t prevCount=chinaRestoreRawCount;
+ assert(chinaRestoreApplyModeByte0(0xC9,CHINA_RESTORE_MODE_0X1B)==0xDB);
+ assert(chinaRestoreApplyModeByte0(0xC9,CHINA_RESTORE_MODE_0X12)==0xD2);
+ assert(chinaRestoreApplyModeByte0(0xD1,CHINA_RESTORE_MODE_LOW3_3)==0xD3);
+ assert(chinaRestoreApplyModeByte0(0xD1,CHINA_RESTORE_MODE_LOW3_2)==0xD2);
+ assert(serviceSettingsSetConfig(true,CHINA_RESTORE_MODE_0X12));
+ uint8_t sample[6]={0x11,0x22,0x33,0x44,0x55,0x66};
+ chinaRestoreEcho(1,0x331,6,sample,3,now);
+ assert(sent==n+1&&last[0]==0x12&&chinaRestoreLastTx[0]==0x12);
+ assert(chinaRestoreLastRaw[0]==0x11&&chinaRestoreLastRaw[5]==0x66);
+ assert(chinaRestoreRawCount==CHINA_RESTORE_RAW_LOG_CAP||chinaRestoreRawCount==prevCount+1);
 }
