@@ -4599,13 +4599,70 @@ static void httpDasTelemetryStats() {
 }
 
 
+static void formatHex6Spaced(const uint8_t d[6],char* out,size_t cap){
+  snprintf(out,cap,"%02X %02X %02X %02X %02X %02X",d[0],d[1],d[2],d[3],d[4],d[5]);
+}
 static void httpServiceSettingsStats(){
-  portENTER_CRITICAL(&serviceSettingsMux);const bool enabled=chinaRestoreEnabled;const uint32_t ok=chinaRestoreTxOk,fail=chinaRestoreTxFail;portEXIT_CRITICAL(&serviceSettingsMux);
-  String json;JsonWriterArduino jw(json);jw.boolean("ok",true);jw.boolean("chinaRestore",enabled);jw.u32("restoreTxOk",ok);jw.u32("restoreTxFail",fail);
-  jw.boolean("canEnter",!canTxAdministrativeHold&&!canUsbPassive()&&p4CanAllRunning());jw.finish();server.send(200,"application/json",json);
+  uint8_t raw[6]={},tx[6]={};
+  portENTER_CRITICAL(&serviceSettingsMux);
+  const bool enabled=chinaRestoreEnabled;
+  const uint8_t mode=chinaRestoreMode<=CHINA_RESTORE_MODE_MAX?chinaRestoreMode:CHINA_RESTORE_MODE_0X1B;
+  const bool burst=chinaRestoreBurst;
+  const uint32_t ok=chinaRestoreTxOk,fail=chinaRestoreTxFail,rxCount=chinaRestoreRxCount;
+  const bool rawValid=chinaRestoreLastRawValid;
+  if(rawValid){memcpy(raw,chinaRestoreLastRaw,6);memcpy(tx,chinaRestoreLastTx,6);}
+  portEXIT_CRITICAL(&serviceSettingsMux);
+  char rawHex[24]="",txHex[24]="";
+  if(rawValid){formatHex6Spaced(raw,rawHex,sizeof(rawHex));formatHex6Spaced(tx,txHex,sizeof(txHex));}
+  String json;JsonWriterArduino jw(json);
+  jw.boolean("ok",true);jw.boolean("chinaRestore",enabled);jw.u32("mode",mode);jw.boolean("burst",burst);
+  jw.u32("restoreTxOk",ok);jw.u32("restoreTxFail",fail);jw.u32("rxCount",rxCount);
+  jw.boolean("rawValid",rawValid);jw.string("lastRawHex",rawHex);jw.string("lastTxHex",enabled&&rawValid?txHex:"");
+  jw.boolean("canEnter",!canTxAdministrativeHold&&!canUsbPassive()&&p4CanAllRunning());jw.finish();
+  server.send(200,"application/json",json);
 }
 static void httpServiceSettingsEnter(){if(serviceSettingsEnter()!=ESP_OK){server.send(409,"application/json","{\"error\":\"tx-unavailable\"}");return;}httpServiceSettingsStats();}
-static void httpServiceSettingsRestore(){bool enabled;if(!httpBoolArg("enabled",enabled)){server.send(400,"application/json","{\"error\":\"invalid-enabled\"}");return;}if(!serviceSettingsSetRestore(enabled)){server.send(503,"application/json","{\"error\":\"save-failed-or-busy\"}");return;}httpServiceSettingsStats();}
+static void httpServiceSettingsRestore(){
+  bool enabled;
+  if(!httpBoolArg("enabled",enabled)){server.send(400,"application/json","{\"error\":\"invalid-enabled\"}");return;}
+  portENTER_CRITICAL(&serviceSettingsMux);
+  uint8_t mode=chinaRestoreMode<=CHINA_RESTORE_MODE_MAX?chinaRestoreMode:CHINA_RESTORE_MODE_0X1B;
+  bool burst=chinaRestoreBurst;
+  portEXIT_CRITICAL(&serviceSettingsMux);
+  if(server.hasArg("mode")){
+    const String mStr=server.arg("mode");
+    if(mStr.length()!=1||mStr[0]<'0'||mStr[0]>('0'+CHINA_RESTORE_MODE_MAX)){server.send(400,"application/json","{\"error\":\"invalid-mode\"}");return;}
+    mode=(uint8_t)(mStr[0]-'0');
+  }
+  if(server.hasArg("burst")){
+    if(!httpBoolArg("burst",burst)){server.send(400,"application/json","{\"error\":\"invalid-burst\"}");return;}
+  }
+  if(!serviceSettingsSetConfig(enabled,mode,burst)){server.send(503,"application/json","{\"error\":\"save-failed-or-busy\"}");return;}
+  httpServiceSettingsStats();
+}
+static void httpServiceSettingsRaw0x331Csv(){
+  ChinaRestoreRawEntry entries[CHINA_RESTORE_RAW_LOG_CAP];
+  uint8_t count=0;
+  portENTER_CRITICAL(&serviceSettingsMux);
+  count=chinaRestoreRawCount;
+  const uint8_t head=chinaRestoreRawHead;
+  const uint8_t start=(uint8_t)((head+CHINA_RESTORE_RAW_LOG_CAP-count)%CHINA_RESTORE_RAW_LOG_CAP);
+  for(uint8_t i=0;i<count;i++){entries[i]=chinaRestoreRawLog[(start+i)%CHINA_RESTORE_RAW_LOG_CAP];}
+  portEXIT_CRITICAL(&serviceSettingsMux);
+  String csv;
+  csv.reserve(64+count*52);
+  csv+="index,ms,hex,b0_hex,das_autopilot,das_autopilot_base\n";
+  char hexBuf[24],lineBuf[96];
+  for(uint8_t i=0;i<count;i++){
+    formatHex6Spaced(entries[i].data,hexBuf,sizeof(hexBuf));
+    const uint8_t b0=entries[i].data[0];
+    snprintf(lineBuf,sizeof(lineBuf),"%u,%lu,%s,0x%02X,%u,%u\n",
+      (unsigned)i,(unsigned long)entries[i].ms,hexBuf,(unsigned)b0,(unsigned)(b0&0x07u),(unsigned)((b0>>3)&0x07u));
+    csv+=lineBuf;
+  }
+  server.sendHeader("Content-Disposition","attachment; filename=\"P4-CAN_0x331_raw.csv\"");
+  server.send(200,"text/csv; charset=utf-8",csv);
+}
 
 #include "automatic_shift/gear_shift_web.h"
 #include "lighting/lighting_web.h"
@@ -6594,6 +6651,7 @@ static void webTask(void *arg) {
     server.on("/api/service-mode/stats",HTTP_GET,httpServiceSettingsStats);
     server.on("/api/service-mode/enter",HTTP_POST,httpServiceSettingsEnter);
     server.on("/api/service-mode/restore",HTTP_POST,httpServiceSettingsRestore);
+    server.on("/api/service-mode/0x331.csv",HTTP_GET,httpServiceSettingsRaw0x331Csv);
     server.on("/api/smartshift/stats",HTTP_GET,httpGearShiftStatus);
     server.on("/api/smartshift/update",HTTP_POST,httpGearShiftConfig);
     server.on("/api/fsd/stats", HTTP_GET, httpFsdSettingsStats);

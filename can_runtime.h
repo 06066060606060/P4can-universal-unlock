@@ -1365,11 +1365,15 @@ static void canSupervisorTask(void* arg) {
         recoveryLastBothActiveMs = now;
         recoveryColdRetryCount = 0;
         recoveryColdRetriesExhausted = false;
+        recoveryWakeRetryCount = 0;
+        recoveryWakeRetriesExhausted = false;
       } else if (recoveryEverBothActive) {
         // Once a real active session has been observed, all three buses going quiet
         // together is treated as normal Tesla sleep, never as a CAN failure.
         if (!anyFresh) {
           recoveryOneBusStaleStartMs = 0;
+          recoveryWakeRetryCount = 0;
+          recoveryWakeRetriesExhausted = false;
           if (!recoverySleeping && recoveryLastBothActiveMs != 0 &&
               (uint32_t)(now - recoveryLastBothActiveMs) >= RECOVERY_SLEEP_QUIET_MS) {
             recoverySleeping = true;
@@ -1379,7 +1383,7 @@ static void canSupervisorTask(void* arg) {
                           (unsigned long)canRecoverySleepCount);
           }
         } else {
-          if (recoverySleeping) {
+          if (recoverySleeping && !recoveryWakeRetriesExhausted) {
             recoverySleeping = false;
             recoveryWakeAcquireStartMs = now;
             canRecoveryWakeCount++;
@@ -1387,7 +1391,7 @@ static void canSupervisorTask(void* arg) {
                           (unsigned long)canRecoveryWakeCount);
           }
 
-          if (recoveryWakeAcquireStartMs == 0) {
+          if (!recoverySleeping && !recoveryWakeRetriesExhausted && recoveryWakeAcquireStartMs == 0) {
             if (recoveryOneBusStaleStartMs == 0) recoveryOneBusStaleStartMs = now;
             if ((uint32_t)(now - recoveryOneBusStaleStartMs) >= RECOVERY_ONE_BUS_STALE_MS &&
                 (recoveryLastHardRequestMs == 0 ||
@@ -1399,13 +1403,24 @@ static void canSupervisorTask(void* arg) {
           }
         }
 
-        if (!recoverySleeping && recoveryWakeAcquireStartMs != 0 &&
+        if (!recoverySleeping && !recoveryWakeRetriesExhausted && recoveryWakeAcquireStartMs != 0 &&
             (uint32_t)(now - recoveryWakeAcquireStartMs) >= RECOVERY_WAKE_ACQUIRE_MS &&
             (recoveryLastHardRequestMs == 0 ||
              (uint32_t)(now - recoveryLastHardRequestMs) >= RECOVERY_HARD_COOLDOWN_MS)) {
-          recoveryLastHardRequestMs = now;
-          recoveryWakeAcquireStartMs = now;
-          requestCanSubsystemRestart(CAN_SUP_HARD_ACQUIRE, CAN_REC_WAKE_ACQUIRE_TIMEOUT);
+          if (recoveryWakeRetryCount < RECOVERY_COLD_MAX_RETRIES) {
+            recoveryWakeRetryCount++;
+            recoveryLastHardRequestMs = now;
+            recoveryWakeAcquireStartMs = now;
+            P4CAN_SERIAL_PRINTF("[CAN SUP] wake acquire retry %u/%u\n",
+                          (unsigned)recoveryWakeRetryCount,
+                          (unsigned)RECOVERY_COLD_MAX_RETRIES);
+            requestCanSubsystemRestart(CAN_SUP_HARD_ACQUIRE, CAN_REC_WAKE_ACQUIRE_TIMEOUT);
+          } else {
+            recoveryWakeRetriesExhausted = true;
+            recoverySleeping = true;
+            recoveryWakeAcquireStartMs = 0;
+            P4CAN_SERIAL_PRINTLN("[CAN SUP] wake acquire retries exhausted -> passive wait");
+          }
         }
       } else {
         // Cold boot / P4-CAN reset before a full A+B acquisition.
@@ -1465,6 +1480,7 @@ static void canSupervisorTask(void* arg) {
         restartP4CanSafely();
       }
     }
+    if (!canSubsystemBusy) chinaRestoreTick(now);
 
     vTaskDelay(pdMS_TO_TICKS(100));
   }
