@@ -36,9 +36,9 @@ assert 'data-panel="panelR79"' in html
 # Settings retain their original navigation and inline root controls.
 settings=re.search(r'<main\b[^>]*data-page="settings"[^>]*>(.*?)</main>',html,re.S).group(1)
 assert not re.search(r'class="[^"]*\b(?:settingsCategory|categoryReveal|settingsItem)\b',settings), 'Settings rows must retain the original visible layout'
-expected_features=['panelNag','panelVisionControl','panelBlink','panelSummon','panelR79','panelCountry','panelTlssc','panelAutoLaneChange','panelUlc','panelPedalMap','panelContinuousAp','panelApDriveProfile','panelSmartShift','panelLighting','panelBatteryPreheat']
+expected_features=['panelNag','panelBlink','panelSummon','panelR79','panelCountry','panelTlssc','panelAutoLaneChange','panelUlc','panelPedalMap','panelApDriveProfile','panelSmartShift','panelLighting','panelBatteryPreheat']
 expected_system=['panelAbout','panelWireless','panelCanGpio','panelDiag','panelResearchCapture','panelOta','panelServiceMode']
-assert re.findall(r'data-panel="([^"]+)"',settings)==[x for x in expected_features if x not in ('panelR79','panelSmartShift','panelCountry','panelUlc','panelContinuousAp')]+['panelR79','panelFsd','panelSmartShift','panelCountry','panelUlc','panelContinuousAp']+expected_system, '3.29.1 Features/System detail row order; ISA, monitoring, menu and choices remain inline'
+assert re.findall(r'data-panel="([^"]+)"',settings)==[x for x in expected_features if x not in ('panelR79','panelSmartShift','panelCountry','panelUlc')]+['panelR79','panelDcas','panelSmartShift','panelCountry','panelUlc']+expected_system, '3.29.1 Features/System detail row order; ISA, monitoring, menu and choices remain inline'
 assert re.findall(r'class="sectiontitle">([^<]+)</div>',settings)==['Features','Experimental','System'], 'Original static section headings'
 assert '<details' not in settings and '<button type="button" class="categorySummary' not in settings
 for action in ('rebootRow','resetSettingsBtn','resetNvsKeepBleBtn','factoryResetBtn'):
@@ -120,7 +120,7 @@ def original_settings_signature(markup):
   if 'profileChips' in classes or attrs.get('id') in ('bannedDangerHead','bannedDangerZone'):return None
   if 'listrow' in classes and any(n['attrs'].get('id') in ('actionsMenuToggle','labMenuToggle') for n in descendants(node)):return None
   if attrs.get('id')=='serviceModeSettingsCard':return None
-  if attrs.get('id')=='canGpioSettingsRow' or attrs.get('data-panel') in ('panelLighting','panelFsd','panelServiceMode','panelAutoLaneChange','panelSmartShift','panelBatteryPreheat','panelResearchCapture'):return None
+  if attrs.get('id')=='canGpioSettingsRow' or attrs.get('data-panel') in ('panelLighting','panelDcas','panelServiceMode','panelAutoLaneChange','panelSmartShift','panelBatteryPreheat','panelResearchCapture'):return None
   children=[]
   for child in node['children']:
    value=canonical(child) if isinstance(child,dict) else child
@@ -134,6 +134,7 @@ if reference.exists():
  reference_bytes=reference.read_bytes()
  assert hashlib.sha256(reference_bytes).hexdigest()=='1458fd4892b313e953032f6e6a3d611fb9af361798ef3eb4d65a678a966f584a','3.29.1 reference provenance'
  reference_settings=re.search(r'<main\b[^>]*data-page="settings"[^>]*>(.*?)</main>',reference_bytes.decode(),re.S).group(0)
+ reference_settings=''.join(line for line in reference_settings.splitlines(True) if 'data-panel="panelVisionControl"' not in line)
  expected_signature=original_settings_signature(reference_settings)[0]
 assert 'Configure R79 timing and bit policy.' in settings
 normalized_settings=settings.replace('data-panel="panelSummon" hidden style="display:none"','data-panel="panelSummon"').replace('<div class="listrow clickable" data-panel="panelAbout"><div><div class="listkey">About</div><div class="listdesc">Firmware and project links</div></div><span class="value" id="sysFw" hidden></span><span class="chev">›</span></div>','<div class="listrow"><div><div class="listkey">Firmware</div><div class="listdesc">Current application</div></div><span class="value" id="sysFw">—</span></div>').replace('Configure R79 timing and bit policy.','Choose the R79 override mode and timing.')
@@ -141,9 +142,9 @@ normalized_settings=re.sub(r'<div class="listrow clickable" data-panel="panelAbo
 # Normalize the approved new grouping only for comparison with the historical baseline.
 exp=re.search(r'<div class="sectionhead"><div class="sectiontitle">Experimental</div></div>\s*<section class="card" id="experimentalSettingsCard">(.*?)</section>',normalized_settings,re.S)
 assert exp is not None
-exp_rows={panel:next(l for l in exp.group(1).splitlines(True) if 'data-panel="'+panel+'"' in l) for panel in ['panelR79','panelFsd','panelSmartShift','panelCountry','panelUlc','panelContinuousAp']}
+exp_rows={panel:next(l for l in exp.group(1).splitlines(True) if 'data-panel="'+panel+'"' in l) for panel in ['panelR79','panelDcas','panelSmartShift','panelCountry','panelUlc']}
 normalized_settings=normalized_settings[:exp.start()]+normalized_settings[exp.end():]
-for panel,before in [('panelR79','panelTlssc'),('panelCountry','panelTlssc'),('panelFsd','panelTlssc'),('panelUlc','panelPedalMap'),('panelContinuousAp','panelApDriveProfile'),('panelSmartShift','panelBatteryPreheat')]:
+for panel,before in [('panelR79','panelTlssc'),('panelCountry','panelTlssc'),('panelDcas','panelTlssc'),('panelUlc','panelPedalMap'),('panelApDriveProfile'),('panelSmartShift','panelBatteryPreheat')]:
  anchor=next(l for l in normalized_settings.splitlines(True) if 'data-panel="'+before+'"' in l)
  normalized_settings=normalized_settings.replace(anchor,exp_rows[panel]+anchor,1)
 normalized_settings=normalized_settings.replace('Auto lane change for standard AP','Experimental auto lane change for standard AP')
@@ -163,7 +164,7 @@ print('PASS: proven 3.29.1 Settings DOM restoration with explicit removed-sectio
 
 # Existing Settings details keep their original Settings header + hero hierarchy.
 # Their feature bodies retain current AP control, capture and P4 diagnostics.
-original_detail_headers={'panelNag': '9b537f93ad8a3c210b901734a1e8138921a8ac092f1f50564c364fc01cf5aa7f', 'panelNagModeH': '9b1ef21f1e2d9eb7964fde6d2c9940b61a3920c36341e69afc5c56c833e28f36', 'panelVisionControl': '89b32c4328f9d5ba6d2f98d51c33c9d5380e3ac777c33d5acb4151f8ac1c3d7a', 'panelBlink': '0cb00c193c259140aed279bdf079900a72d034c4dc3976588b68bc09691a403d', 'panelSummon': 'd74e0cca26dc1a132e85f2c57e99f7c5fb6d8ffe8c043b015a23bc6053118f82', 'panelR79': 'ffb0915b114be7291d4c16c07b667ec7f0c7e4da7b84360f62c594f5faff2b2b', 'panelCountry': '8ffb50d36eabe2a8efc41c5e66da1bf06daf0fd3925a13fdc10558b064b2d3d0', 'panelTlssc': '87e22d30494de7ccef8ff8dfe11519aee4c3d14e226068cf9a2f7a2390d3af55', 'panelUlc': '398041803b4125b15a7965468fa58a508ed37d2f16e9acfe7bfef02ab22341ab', 'panelPedalMap': '202a41117641751bb6c8dcc8ddfc861a8ff77b51c73c88c20e23955862e77965', 'panelContinuousAp': '61e17d0795a992df1922f2a499e6a8a360edb712490a04ae3e0c5ff06c291a8e', 'panelApDriveProfile': '8c05e455de9c70525b8e5ecc7ae2fd50aa0b85a1f0addbe5c3197f4c0e22cbc7', 'panelWireless': '543a1b39db74ef57a22dbf57e6f3a9be13045509cac33bb5af2c336bc801e7ee', 'panelDiag': '41e6032c1a01a5d8ccc1594829cfcf7e641d38d5766875358c8433783989c53e', 'panelOta': '799b2d2219a7f77d0ebe095d8425a8a3d288d85779a003dc6aee3f2c87fc4a3c'}
+original_detail_headers={'panelNag': '9b537f93ad8a3c210b901734a1e8138921a8ac092f1f50564c364fc01cf5aa7f', 'panelNagModeH': '9b1ef21f1e2d9eb7964fde6d2c9940b61a3920c36341e69afc5c56c833e28f36', 'panelBlink': '0cb00c193c259140aed279bdf079900a72d034c4dc3976588b68bc09691a403d', 'panelSummon': 'd74e0cca26dc1a132e85f2c57e99f7c5fb6d8ffe8c043b015a23bc6053118f82', 'panelR79': 'ffb0915b114be7291d4c16c07b667ec7f0c7e4da7b84360f62c594f5faff2b2b', 'panelCountry': '8ffb50d36eabe2a8efc41c5e66da1bf06daf0fd3925a13fdc10558b064b2d3d0', 'panelTlssc': '87e22d30494de7ccef8ff8dfe11519aee4c3d14e226068cf9a2f7a2390d3af55', 'panelUlc': '398041803b4125b15a7965468fa58a508ed37d2f16e9acfe7bfef02ab22341ab', 'panelPedalMap': '202a41117641751bb6c8dcc8ddfc861a8ff77b51c73c88c20e23955862e77965', 'panelApDriveProfile': '8c05e455de9c70525b8e5ecc7ae2fd50aa0b85a1f0addbe5c3197f4c0e22cbc7', 'panelWireless': '543a1b39db74ef57a22dbf57e6f3a9be13045509cac33bb5af2c336bc801e7ee', 'panelDiag': '41e6032c1a01a5d8ccc1594829cfcf7e641d38d5766875358c8433783989c53e', 'panelOta': '799b2d2219a7f77d0ebe095d8425a8a3d288d85779a003dc6aee3f2c87fc4a3c'}
 full_dom=SettingsDOM();full_dom.feed(html)
 def node_structure(node):
  return [node['tag'],sorted(node['attrs'].items()),[node_structure(c) if isinstance(c,dict) else c for c in node['children']]]

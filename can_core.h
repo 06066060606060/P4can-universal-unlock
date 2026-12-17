@@ -810,7 +810,7 @@ enum NagMode : uint8_t {
   MODE_C = 3, MODE_H = 7
 };
 
-struct NagConfig {
+struct NagConfigV1 {
   bool     enabled;
   bool     ignoreApState;
   uint8_t  method;
@@ -840,7 +840,26 @@ struct NagConfig {
   uint8_t  steeringByteLo;
 };
 
+struct NagConfig : NagConfigV1 {
+  bool pauseDuringLaneChange;
+};
+
 static NagConfig nagCfg;
+// Both values are protected by stateMux. The driver independently checks
+// its published gate before loading queued 0x370 frames.
+static bool nagLaneChangeInProgress = false;
+static bool nagLaneChangePauseEnabled = false;
+
+static void nagLaneChangePauseSetEnabled(bool enabled) {
+  portENTER_CRITICAL(&stateMux);
+  nagLaneChangePauseEnabled = enabled;
+  p4_twai_set_party_370_pause(enabled && nagLaneChangeInProgress);
+  portEXIT_CRITICAL(&stateMux);
+}
+
+static bool nagLaneChangeBlocks(uint16_t id) {
+  return id == 0x370u && p4_twai_party_370_paused();
+}
 static portMUX_TYPE nagCfgMux = portMUX_INITIALIZER_UNLOCKED;
 
 // RX selector cache: Party CAN carries many unrelated frames. Keep the three
@@ -887,6 +906,7 @@ static void nagCfgCommit(const NagConfig &c) {
   nagCfg = normalized;
   nagRxSelectorsPublishLocked(nagCfg);
   portEXIT_CRITICAL(&nagCfgMux);
+  nagLaneChangePauseSetEnabled(normalized.pauseDuringLaneChange);
 }
 
 static void nagRxSelectorsRefreshFromConfig() {
@@ -1024,6 +1044,7 @@ static inline const char* nagSkipReasonName(uint8_t reason) {
     case NAG_SKIP_DECISION: return "MODE_DECISION";
     case NAG_SKIP_STOPPED: return "STOPPED_0_KPH";
     case NAG_SKIP_SPEED_STALE: return "SPEED_STALE";
+    case NAG_SKIP_LANE_CHANGE: return "LANE_CHANGE";
     default: return "NONE";
   }
 }
@@ -1060,7 +1081,8 @@ static void nagDiagRecordSkip(NagSkipReasonPure reason, uint32_t now) {
   // driving-relevant interruption. Preserve them in counters, not Last Skip.
   if (reason == NAG_SKIP_HANDS_ON || reason == NAG_SKIP_AP_INVALID ||
       reason == NAG_SKIP_AP_INACTIVE || reason == NAG_SKIP_DECISION ||
-      reason == NAG_SKIP_STOPPED || reason == NAG_SKIP_SPEED_STALE) {
+      reason == NAG_SKIP_STOPPED || reason == NAG_SKIP_SPEED_STALE ||
+      reason == NAG_SKIP_LANE_CHANGE) {
     nagLastSkipReason = (uint8_t)reason;
     nagLastSkipMs = now;
   }
@@ -1117,6 +1139,7 @@ static void nagCfgSetCommonDefaults(NagConfig& c) {
   c.tsl9InputMode  = TSL9_INPUT_MODE_DEFAULT_PURE;
   c.tsl9LegacyRoute = TSL9_LEGACY_ROUTE_DEFAULT_PURE;
   c.pauseAtZeroSpeed = false;
+  c.pauseDuringLaneChange = false;
   c.modeHStopBehavior = nagModeHDefaultStopBehaviorPure();
   c.burstMs        = 1000;
   c.pauseMs        = 1500;
@@ -1226,17 +1249,22 @@ struct NagScrollStoredSnapshot {
 static NagScrollStoredSnapshot nagScrollRuntimeSnapshot();
 static void nagScrollRuntimeRestore(const NagScrollStoredSnapshot&);
 
-struct NagStoredSnapshot {
+struct NagStoredSnapshotV1 {
   uint32_t version;
-  NagConfig config;
+  NagConfigV1 config;
   ModeHConfigPure human;
   uint8_t variant;
   NagScrollStoredSnapshot scroll;
+};
+struct NagStoredSnapshot {
+  NagStoredSnapshotV1 base;
+  uint8_t pauseDuringLaneChange;
 };
 static bool nagNvsReadError = false;
 
 static void nagCfgLoadSafeDefaults() {
   nagCfgDefaultsModeH(nagCfg);
+  nagLaneChangePauseSetEnabled(false);
   nagCfgApplyActiveProfilePolicy(nagCfg, true);
   nagHumanRuntimeLoadDefaults();
   if (nagNvsReadError) {
@@ -1252,14 +1280,16 @@ static bool nagCfgPersistSnapshot(const NagConfig& config,
                           uint8_t variant, const NagScrollStoredSnapshot& scroll) {
   if (nagNvsReadError) return false;
   NagStoredSnapshot stored = {};
-  stored.version = 1u;
-  stored.config = config;
-  nagCfgClampAll(stored.config);
-  nagCfgApplyActiveProfilePolicy(stored.config, false);
-  stored.human = human;
-  stored.scroll = scroll;
-  stored.variant = nagModeHVariantValidPure(variant)
+  NagConfig normalized = config;
+  nagCfgClampAll(normalized);
+  nagCfgApplyActiveProfilePolicy(normalized, false);
+  stored.base.version = 2u;
+  stored.base.config = normalized;
+  stored.base.human = human;
+  stored.base.scroll = scroll;
+  stored.base.variant = nagModeHVariantValidPure(variant)
       ? variant : nagModeHDefaultVariantPure();
+  stored.pauseDuringLaneChange = normalized.pauseDuringLaneChange ? 1u : 0u;
   return nvsCheckedWriteBlob("nag", "snapshot", &stored, sizeof(stored));
 }
 
@@ -1285,22 +1315,35 @@ static bool nagCfgSaveCandidate(const NagConfig& config) {
 
 static void nagCfgLoad() {
   nagNvsReadError = false;
-  NagStoredSnapshot stored = {};
-  bool found = false;
-  if (!nvsCheckedReadBlob("nag", "snapshot", &stored, sizeof(stored), found)) {
+  NagStoredSnapshot snapshot = {};
+  CheckedPreferences snapshotReader;
+  const bool opened = snapshotReader.begin("nag", true);
+  const bool found = opened && snapshotReader.isKey("snapshot");
+  const size_t size = found ? snapshotReader.getBytesLength("snapshot") : 0u;
+  const bool legacy = size == sizeof(NagStoredSnapshotV1);
+  const bool sizeValid = legacy || size == sizeof(snapshot);
+  const bool read = !found || (sizeValid &&
+      snapshotReader.getBytes("snapshot", &snapshot, size) == size);
+  snapshotReader.end();
+  if (!opened || !read || !snapshotReader.ok()) {
     nagNvsReadError = true;
     nagCfgLoadSafeDefaults();
     return;
   }
   if (found) {
-    if (stored.version != 1u || !nagModePersistedIdSupported(stored.config.mode) ||
+    const NagStoredSnapshotV1 &stored = snapshot.base;
+    if (stored.version != (legacy ? 1u : 2u) ||
+        snapshot.pauseDuringLaneChange > 1u ||
+        !nagModePersistedIdSupported(stored.config.mode) ||
         !modeHConfigValidPure(stored.human)) {
       nagNvsReadError = true;
       nagCfgLoadSafeDefaults();
       return;
     }
     nagScrollRuntimeRestore(stored.scroll);
-    nagCfg = stored.config;
+    static_cast<NagConfigV1&>(nagCfg) = stored.config;
+    nagCfg.pauseDuringLaneChange = !legacy && snapshot.pauseDuringLaneChange != 0u;
+    nagLaneChangePauseSetEnabled(nagCfg.pauseDuringLaneChange);
     nagCfgClampAll(nagCfg);
     nagCfgApplyActiveProfilePolicy(nagCfg, true);
     portENTER_CRITICAL(&nagHumanMux);
@@ -1627,7 +1670,6 @@ static void nagUpdateSteering(const uint8_t* data, uint8_t dlc) {
 // ── Forward declarations : summon status handlers (defined in CAN B section) ──
 // On Model YL these are also called from CAN A (TWAI).
 static void handle280(const uint8_t *data);
-static void handle390(const uint8_t *data);
 static void handle921(const uint8_t *data, uint8_t dlc);
 static void handle1016(const uint8_t *data, uint8_t dlc);
 static bool nagApInjectionGateOpen();
@@ -1715,6 +1757,29 @@ static Tsl9DasTransformResultPure nagTsl9TransformStock(
     portEXIT_CRITICAL(&isaSuppressionControlMux);
   }
   return result;
+}
+
+// Physical PARTY 0x39B carries the same DAS warning field as 0x399.
+static void isaSuppressParty39B(const CanFrame &stock, uint32_t epoch, uint32_t receivedMs) {
+  if (stock.bus != P4_PARTY || stock.can_id != 0x39Bu || stock.can_dlc != 8u ||
+      !activeProfileIsaSuppressionSupported()) return;
+  const auto config = nagTsl9TransformConfigSnapshot();
+  CanFrame out = stock;
+  const auto result = nagTsl9TransformStock(config, false, true, 0x39Bu,
+                                           out.data, out.can_dlc, receivedMs);
+  if (!result.isaModified || !canTxBarrierMutex ||
+      xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) return;
+  const bool allowed = !canTxAdministrativeHold && !canUsbPassive() &&
+      p4CanAllRunning() && epoch != 0u && epoch == canTxBarrierState.epoch &&
+      uint32_t((uint32_t)millis() - receivedMs) <= 100u &&
+      canTxCancellationGenerationSnapshot(&isaSuppressionGeneration) ==
+          config.isaSuppressionGenerationSnapshot;
+  if (allowed) {
+    const esp_err_t err = p4CanSendFrame(&out);
+    nagTsl9RecordTx(err == ESP_OK, (uint32_t)millis(),
+                   uint8_t((out.data[5] >> 2) & 15u), false, true);
+  }
+  xSemaphoreGive(canTxBarrierMutex);
 }
 
 static bool nagProcessTsl9NativeA(const struct CanFrame& rxf) {
@@ -1807,7 +1872,7 @@ static void nagProcessNativeAFrame(const struct CanFrame& rxf) {
   if (ylProfile) {
     switch (id) {
       case 280: if (dlc >= 7) handle280(rxf.data); break;
-      case 390: if (dlc >= 8) handle390(rxf.data); break;
+
       case 921:
         if (dlc >= 6) handle921(rxf.data, dlc);
         break;
@@ -1922,6 +1987,12 @@ static void nagProcessNativeAFrame(const struct CanFrame& rxf) {
     return;
   }
 
+  if (nagLaneChangeBlocks(id)) {
+    if (modeNow == MODE_H) nagHumanRuntimeReset(false);
+    nagDiagRecordSkip(NAG_SKIP_LANE_CHANGE, nowMs);
+    return;
+  }
+
   bool pauseAtZero = false;
   uint8_t modeHStopBehavior = nagModeHDefaultStopBehaviorPure();
   portENTER_CRITICAL(&nagCfgMux);
@@ -2017,6 +2088,11 @@ static void nagProcessNativeAFrame(const struct CanFrame& rxf) {
                  + txf.data[4] + txf.data[5] + txf.data[6];
       txf.data[7] = (uint8_t)((s + 0x73) & 0xFF);
 
+      if (nagLaneChangeBlocks(id)) {
+        if (modeNow == MODE_H) nagHumanRuntimeReset(false);
+        nagDiagRecordSkip(NAG_SKIP_LANE_CHANGE, nowMs);
+        return;
+      }
       unsigned long t0 = micros();
       esp_err_t err = ESP_OK;
       NativeATxResultReason txReason = NATIVE_A_TX_INVALID_MSG;

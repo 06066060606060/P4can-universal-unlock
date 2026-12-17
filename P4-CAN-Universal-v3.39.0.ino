@@ -1,4 +1,4 @@
-// P4-CAN Universal v3.35.0 - Model 3/Y / Model YL firmware
+// P4-CAN Universal v3.39.0 - Model 3/Y / Model YL firmware
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -79,9 +79,9 @@
 #include "text_format_arduino.h"
 #include "json_writer_arduino.h"
 
-#define FW_VERSION "v3.35.3"
+#define FW_VERSION "v3.39.0"
 
-#include "continuous_ap_fsm_pure.h"
+
 #include "p4can_core_state.h"
 #include "p4can_forward.h"
 #include "can_usb_logger.h"
@@ -92,9 +92,15 @@
 #include "can_busoff_persistence.h"
 #include "vehicle_logic.h"
 #include "automatic_shift/gear_shift_runtime.h"
-#include "continuous_ap_runtime.h"
+
 #include "preheat_runtime.h"
 #include "lighting/lighting_runtime.h"
+#include "eap_anti_restart.h"
+#include "door_hazard.h"
+#include "hardcore_summon.h"
+#include "summon_test.h"
+#include "seat_control.h"
+#include "summon_range_unlock.h"
 #include "web_api.h"
 #include "can_runtime.h"
 #include "can_usb_logger_task.h"
@@ -108,8 +114,6 @@ void setup() {
   delay(300);
   if (!p4NetworkPrepare())
     Serial.println("[P4-CAN WiFi] HOSTED_PINS_FAILED: WiFi/BLE initialization blocked");
-  canUsbLoadMode();
-  setCanTxAdministrativeHold(false);
   delay(100); // Boot settle retained for behavior compatibility; CAN startup is not held here
 
   rtcBootCount++;
@@ -191,6 +195,9 @@ void setup() {
 
   (void)p4CanGpioLoadAtBoot();
 
+  canUsbLoadMode();
+  setCanTxAdministrativeHold(false);
+
   canTxBarrierMutex = xSemaphoreCreateMutex();
   if (!canTxBarrierMutex) {
     P4CAN_SERIAL_PRINTLN("CAN TX recovery barrier allocation failed! Rebooting...");
@@ -225,19 +232,24 @@ void setup() {
   nvsSchemaRead();
   (void)(featureConfigMigrateToSchema2() && featureConfigMigrateToSchema3());
   featureCfgLoad();
-  fsdSettingsLoad();
+  dcasLoad();
   gearShiftConfigLoad();
   serviceSettingsLoad();
+  eapNrLoad();
+  seatLoad();
+  sruLoad();
   lightingSettingsLoad();
-  continuousApControlLoad();
+  doorHazardConfigLoad();
+
   nagCfgLoad();
   summonCfgLoad();
   ulcCfgLoadAndMigrate();
   retiredLabSpeedSettingsCleanup();
-  visionControlCfgLoad();
   autoLaneChangeLabCfgLoadAndMigrate();
   countryOverrideCfgLoad();
   r79CfgLoad();
+  hcEchoLoad();
+  summonTestLoad();
   s3xyAutoLoadConfig();
   nvsSchemaFinalize();
   canBusOffPersistenceLoad();
@@ -303,6 +315,10 @@ void setup() {
   if (!recoveryStartCanTasks()) restartP4CanSafely();
   if(xTaskCreatePinnedToCore(gearShiftTask,"autoShift",12288,nullptr,2,nullptr,0)!=pdPASS)restartP4CanSafely();
   if(xTaskCreatePinnedToCore(lightingTask,"lighting",4096,nullptr,1,nullptr,0)!=pdPASS)restartP4CanSafely();
+  if(xTaskCreatePinnedToCore(seatControlTask,"seatCtl",5120,nullptr,1,nullptr,0)!=pdPASS)
+    P4CAN_SERIAL_PRINTLN("Seat control task creation failed");
+  if(xTaskCreatePinnedToCore(sruTask,"summon",4096,nullptr,1,nullptr,0)!=pdPASS)
+    P4CAN_SERIAL_PRINTLN("Unlimited summon task creation failed");
   bootCaptureMarkOnce(&bootCapCanTasksStartedMs);
 
   BaseType_t retSup = xTaskCreatePinnedToCore(canSupervisorTask, "canSup", 6144, nullptr, 3, &canSupervisorHandle, 0);
@@ -367,5 +383,6 @@ void loop() {
     );
   }
 #endif
+  lightingAmbientTemporaryTick(millis());
   vTaskDelay(pdMS_TO_TICKS(1000));
 }

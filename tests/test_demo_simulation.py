@@ -8,21 +8,13 @@ with sync_playwright() as pw:
  url=(root/'dashboard_demo.html').as_uri()
  page.goto(url);page.wait_for_function('universalBootReady')
  assert not page.locator('body').evaluate("e=>e.classList.contains('setup-active')")
- page.evaluate("openPanel('panelFsd');fetchFsdSettings()")
- page.wait_for_function('fsdSettingsSaved!==null')
- assert page.locator('#fsdBus,#gpsEnabled,#gpsLatitude,#gpsLongitude').count()==0
- def toggle(id):
-  page.locator('label.toggle').filter(has=page.locator('#'+id)).click()
-  page.wait_for_function('!fsdSettingsBusy')
- toggle('fsdMaster');toggle('fsdField1');toggle('fsdSuspendAp')
- assert page.evaluate('fsdSettingsSaved.enabled&&fsdSettingsSaved.suspendDuringAp')
- assert page.locator('#fsdBus,#gpsEnabled,#gpsLatitude,#gpsLongitude').count()==0
- page.evaluate("__t2PreviewSetAp('AUTOSTEER');fetchFsdSettings()")
- page.wait_for_function("document.getElementById('fsdSettingsStatus').textContent.includes('Suspended')")
- page.evaluate("__t2PreviewSetAp('OFF');fetchFsdSettings()")
- page.wait_for_function("document.getElementById('fsdSettingsStatus').textContent==='Echo enabled'")
- page.reload();page.wait_for_function('universalBootReady');page.evaluate("openPanel('panelFsd');fetchFsdSettings()")
- page.wait_for_function('fsdSettingsSaved?.enabled===true')
+ page.evaluate("openPanel('panelDcas')")
+ page.wait_for_function('dcasSaved!==null')
+ assert page.locator('#panelDcas .card').count()==1
+ assert page.locator('#dcasSettingsCard').is_visible()
+ assert page.locator('#fsdMaster,#fsdDoorButton,#fsdField1,#fsdDriverProfileRead,#gpsEnabled,#gpsLatitude,#gpsLongitude').count()==0
+ assert not page.evaluate("window.__t2DemoRequests.some(r=>r.path.startsWith('/api/fsd/'))")
+ page.locator('#panelDcas .backbtn').click()
  page.evaluate("showPage('settings')")
  assert page.locator('#actionsMenuToggle,#actionsNavBtn').count()==0
  page.locator('[data-panel=panelBatteryPreheat]').click();assert page.locator('#panelBatteryPreheat').is_visible()
@@ -33,7 +25,7 @@ with sync_playwright() as pw:
  for width in [360,430,1280]:
   page.set_viewport_size(dict(width=width,height=1000))
   assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
-  page.evaluate("openPanel('panelFsd')");assert page.locator('#panelFsd').evaluate('e=>e.scrollWidth<=e.clientWidth')
+  page.evaluate("openPanel('panelDcas')");assert page.locator('#panelDcas').evaluate('e=>e.scrollWidth<=e.clientWidth')
  assert not errors,errors
  browser.close()
-print('PASS: simulated boot, five models, FSD save/AP suspension/resume, Actions and responsive controls')
+print('PASS: simulated boot, five models, DCAS panel, Actions and responsive controls')

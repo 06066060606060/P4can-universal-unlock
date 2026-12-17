@@ -11,6 +11,9 @@ ns={'__file__':str(p)}
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(p),'exec'),ns)
 native='#include <initializer_list>\n'+ns['fixture'].split('int main(void) {')[0]
 native=native.replace('bool extd,rtr,ss,self,dlc_non_comp;','bool extd,rtr,ss,self,dlc_non_comp; uint32_t flags;')
+# Normalize nested C designators only in this C++ host fixture (GCC/Clang).
+import re
+native=re.sub(r'\.config\.retry_cnt = ([^,]+),\s*\.config\.loopback = ([^,]+),', r'.config = {.retry_cnt = \1, .loopback = \2},', native)
 for dec in ('void diagFakeEnter(void)','void diagFakeExit(void)','int64_t esp_timer_get_time(void)'):
  native=native.replace(dec,'extern "C" '+dec)
 # Keep pre-implementation RED executable; this fallback deliberately retains
@@ -34,6 +37,9 @@ static twai_handle_t testDriver;
 static twai_handle_t p4CanHandles[3];
 static unsigned p4CanTxAccepted[3],p4CanTxRejected[3],diagBegins,diagEnds,timingBegins,timingEnds,diagRejected,timingRejected;
 static bool allRunning=true;
+static bool parkBlocked=false;
+static bool p4CanParkTxBlocked(){return parkBlocked;}
+static bool p4CanParkBlocksR79(){return parkBlocked;}
 static bool yl=false;
 static bool activeProfileIsYl(){return yl;}
 static bool p4CanOnline[3]={true,true,true};
@@ -55,8 +61,7 @@ static bool ulcSnoozePending=true;static uint32_t ulcSnoozeExpireMs=1000;
 static unsigned ulcSnoozeTxFail=0,ulcSnoozeTxOk=0,sumTxFail=0,sumTxOk=0;
 static int activeVehicleProfile=1,activeVehicleTopology=1;
 static CanTxBarrierState canTxBarrierState={1,3};
-static constexpr uint8_t CAN_TX_FRESH_BOTH=3,VISION_CONTROL_CHASSIS_PURE=0;
-static constexpr uint32_t VISION_CONTROL_FRESH_MS_PURE=250;
+static constexpr uint8_t CAN_TX_FRESH_BOTH=3;
 static uint32_t millis(){return nowMs;}
 static bool getBit(const uint8_t*d,int b){return(d[b/8]>>(b%8))&1;}
 static void setBit(uint8_t*d,int b,bool v){if(v)d[b/8]|=1<<(b%8);else d[b/8]&=~(1<<(b%8));}
@@ -72,9 +77,7 @@ static uint8_t p4CanBusB(){return 0;}
 static p4_twai_rx_metadata_t p4CanMux1Origin[3]={};
 static uint32_t p4CanReadinessMask(){return 15;}
 static bool canTxBarrierAllowsMaskedPure(const CanTxBarrierState&s,uint32_t epoch,uint8_t mask){return fresh&&epoch_policy::allowsMasked(s,epoch,mask);}
-static bool visionControlApplyFinal(uint8_t*d,int){setBit(d,40,true);return true;}
 static bool r79DmsApplyFinal(uint8_t*d){setBit(d,43,false);return true;}
-static void visionControlRecordTx(bool,int,bool){}
 static void canBTraceRecordTx(const twai_message_t*,esp_err_t){}
 static void p4R79TimingGateRejected(uint8_t,const twai_message_t*,uint32_t,int32_t,uint8_t,uint32_t){}
 
@@ -127,13 +130,13 @@ static void cancelControl(bool door,bool pressed=true){
 }
 '''
 runtime=(root/'can_runtime.h').read_text()
-line=next(x.strip() for x in runtime.splitlines() if 'const bool ulcCloneClaimed =' in x)
-app+='\nstatic bool lateStock(const twai_message_t&f,bool mux1StockClaimed){'+line+'return ulcCloneClaimed;}\n'
+line=next(x.strip() for x in runtime.splitlines() if 'if (!mux1StockClaimed) injectUlcSnooze3fdMux1(f);' in x)
+app+='\nstatic bool lateStock(const twai_message_t&f,bool mux1StockClaimed){'+line.replace(') inject', ') return inject')+'return false;}\n'
 app+=r'''
 static void request(){ulcSnoozePending=true;ulcSnoozeExpireMs=nowMs+1000;}
 static void composed(const twai_hal_frame_t&f){
  assert(f.header.id==0x3FD);assert(!getBit(f.data,18)&&!getBit(f.data,19)&&getBit(f.data,47));
- assert(getBit(f.data,36)&&getBit(f.data,40)&&!getBit(f.data,43));
+ assert(getBit(f.data,36)&&!getBit(f.data,40)&&!getBit(f.data,43));
 }
 int main(){
  twai_obj_t d;twai_hal_context_t h;Queue q,r;
@@ -186,14 +189,14 @@ int main(){
  twai_message_t latest=stock;latest.data[1]=0xA6;latest.data[6]=0x5C;
  assert(lateStock(latest,false));assert(!ulcSnoozePending);
  assert(h.n==2 && h.sent[1].data[1]==0xA6 && h.sent[1].data[6]==0x5C);
- assert(getBit(h.sent[1].data,18)&&getBit(h.sent[1].data,36)&&getBit(h.sent[1].data,40)&&!getBit(h.sent[1].data,43));finish(&d);
- // DMS/vision-only clones also drop when busy and recompose on the next stock.
+ assert(getBit(h.sent[1].data,18)&&getBit(h.sent[1].data,36)&&!getBit(h.sent[1].data,40)&&!getBit(h.sent[1].data,43));finish(&d);
+ // DMS-only clones also drop when busy and recompose on the next stock.
  assert(p4CanSendB(&normal,0)==ESP_OK);const unsigned overlayBefore=h.n;
  assert(mux1DisplayTransmit(&stock,1,3,true)==ESP_ERR_TIMEOUT);
  assert(q.n==0 && !ulcSnoozePending);finish(&d);assert(h.n==overlayBefore);
  latest.data[1]=0xB7;
  assert(mux1DisplayTransmit(&latest,1,3,true)==ESP_OK);
- assert(h.sent[h.n-1].data[1]==0xB7 && getBit(h.sent[h.n-1].data,40) && !getBit(h.sent[h.n-1].data,43));
+ assert(h.sent[h.n-1].data[1]==0xB7 && !getBit(h.sent[h.n-1].data,40) && !getBit(h.sent[h.n-1].data,43));
  assert(!getBit(h.sent[h.n-1].data,36));finish(&d);
  const unsigned beforeReadiness=h.n;
  // Readiness rejection shares adapter diagnostics and cannot consume ULC or load HAL.
@@ -221,8 +224,8 @@ int main(){
  assert(ulcSnoozePending && q.n==0 && h.n==beforePending);
  assert(!lateStock(stock,true));finish(&d);composed(h.sent[1]);finish(&d);
  assert(r79ApGateTransmitOnce(&r79,0,1)==ESP_OK);assert(!ulcSnoozePending);composed(h.sent[2]);finish(&d);
- // Inactive R79 retains ordinary standalone ULC, with vision and DMS overlays.
- request();assert(lateStock(stock,false));assert(!ulcSnoozePending);assert(getBit(h.sent[3].data,36)&&getBit(h.sent[3].data,18)&&getBit(h.sent[3].data,40)&&!getBit(h.sent[3].data,43));finish(&d);
+ // Inactive R79 retains ordinary standalone ULC, with the DMS overlay.
+ request();assert(lateStock(stock,false));assert(!ulcSnoozePending);assert(getBit(h.sent[3].data,36)&&getBit(h.sent[3].data,18)&&!getBit(h.sent[3].data,40)&&!getBit(h.sent[3].data,43));finish(&d);
  request();workPending=true;assert(!lateStock(stock,false));assert(ulcSnoozePending);workPending=false;
  // Rejected authorization and periodic cancellation never consume the request.
  gate=false;assert(r79ApGateTransmitOnce(&r79,0,1)==ESP_ERR_INVALID_STATE);assert(ulcSnoozePending);gate=true;
@@ -304,16 +307,24 @@ int main(){
  handle102LaneChangeCancel(shortDoor,3);assert(!ulcSnoozePending);
  // A recovery between ordinary epoch capture and final admission still
  // rejects the stale clone and retains ULC for a newly authorized stock.
- for(bool display:{false,true}){
+ for(bool requireDms:{false,true}){
   init(&d,&h,&q,&r,0);p4CanHandles[0]=&d;nowMs=1000;canTxBarrierState={77,CAN_TX_FRESH_BOTH};
   const auto epoch=canTxEpochSnapshot();assert(epoch==77);
   assert(xSemaphoreTake(canTxBarrierMutex,0)==pdTRUE);++canTxBarrierState.epoch;xSemaphoreGive(canTxBarrierMutex);
-  request();assert(mux1DisplayTransmit(&stock,epoch,CAN_TX_FRESH_BOTH,display)==ESP_ERR_INVALID_STATE);
+  request();assert(mux1DisplayTransmit(&stock,epoch,CAN_TX_FRESH_BOTH,requireDms)==ESP_ERR_INVALID_STATE);
   assert(ulcSnoozePending&&h.n==0&&!barrierLocked);
-  assert(mux1DisplayTransmit(&stock,canTxEpochSnapshot(),CAN_TX_FRESH_BOTH,display)==ESP_OK);
+  assert(mux1DisplayTransmit(&stock,canTxEpochSnapshot(),CAN_TX_FRESH_BOTH,requireDms)==ESP_OK);
   assert(!ulcSnoozePending&&getBit(h.sent[0].data,36));finish(&d);
  }
- puts("PASS: actual R79/ULC/DMS/vision final composition, empty/busy native dispatch, failed admission, cancellation, pending ownership and rollover");
+ // Park/Summon blocks both R79 producers; no base-R79 exception remains.
+ init(&d,&h,&q,&r,0);testDriver=&d;p4CanHandles[0]=&d;
+ parkBlocked=true;gate=true;twaiReady=true;canTxAdministrativeHold=false;allRunning=true;
+ r79ApGateGeneration=1;r79Mode1PostMux2Generation=2;request();p4_twai_set_park_tx_mode_v2(&d,1);
+ assert(r79ApGateTransmitOnce(&r79,0,1)==ESP_ERR_INVALID_STATE);
+ assert(r79LabDirectTwaiTransmitOnce(&r79,0,&r79Mode1PostMux2Generation,2,1,nullptr)==ESP_ERR_INVALID_STATE);
+ assert(h.n==0&&ulcSnoozePending);
+ parkBlocked=false;
+ puts("PASS: actual R79/ULC/DMS final composition, empty/busy native dispatch, failed admission, cancellation, pending ownership and rollover");
  assert(reentrantTakes==0&&"final composer must not reacquire the caller-owned TX mutex");
 }
 '''

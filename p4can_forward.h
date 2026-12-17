@@ -238,7 +238,6 @@ static void blinkATxTick();
 static bool nagApInjectionGateOpen();
 static void nagApGateSnapshot(bool &validOut, bool &activeOut);
 static void handle280(const uint8_t *data);
-static void handle390(const uint8_t *data);
 static void handle921(const uint8_t *data, uint8_t dlc);
 static void handle1016(const uint8_t *data, uint8_t dlc);
 static bool ulcNoConfirmEnabledSnapshot();
@@ -342,9 +341,8 @@ static bool canMaintenanceActive();
 static bool prepareCanForMaintenance();
 static void restartP4CanSafely();
 
-static inline bool continuousApOwnsInputRoute(ContApRoute route);
 
-static inline bool continuousApValidateNagCanA(struct CanFrame *out,void *arg);
-static inline bool continuousApValidateNagCanB(twai_message_t *out,void *arg);
 
-static bool toggleFsdSettingsFromButton();
+
+
+

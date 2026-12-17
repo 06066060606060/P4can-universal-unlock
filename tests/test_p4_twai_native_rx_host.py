@@ -13,7 +13,7 @@ path = ROOT / 'p4_twai_driver.c'
 source = (path if path.exists() else ROOT / 'vendor/twai/twai.c.txt').read_text()
 begin = source.index('esp_err_t twai_receive_v2(')
 receive = source[begin:source.index('\n}', begin) + 2]
-begin = source.index('typedef struct {\n    twai_hal_frame_t frame;')
+begin = source.index('typedef struct {\n    twai_hal_frame_t frame;', source.index('// Native RX epochs'))
 boundary_types = source[begin:source.index('static uint32_t p4_twai_boundary_advance(', begin)]
 header = (ROOT/'p4_twai_priority.h').read_text()
 meta_start = header.index('typedef struct {')
@@ -213,7 +213,8 @@ int main(void){
   assert(reads==1&&queueCalls==readOk);assert(obj.rx_msg_count==(readOk&&queueOk));
   assert(isrSends==(readOk&&from_isr)&&taskSends==(readOk&&!from_isr));
   assert(obj.rx_missed_count==(readOk&&!queueOk));assert(obj.rx_overrun_count==!readOk);
-  if(readOk&&queueOk)assert(queued[0].boundary==0);++cases;
+  if(readOk&&queueOk)assert(queued[0].boundary==0);
+  ++cases;
  }
  // Real observe -> queue token -> receive publication, in both ISR/task drains.
  for(unsigned from_isr=0;from_isr<2;from_isr++){

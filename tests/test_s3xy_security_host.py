@@ -178,7 +178,7 @@ class SecurityHost(unittest.TestCase):
   self.assertEqual(baseline['basePackage'],'P4-CAN-Universal-v3.30.1')
   # This diagnostic patch intentionally adds transport/guard/web observations.
   # Retain byte-level protection for all other inherited production headers/C.
-  observed={'index_html.h','can_runtime.h','p4can_forward.h','vehicle_profile.h','web_api.h','s3xy_ble.h','p4_can.h','nvs_keep_ble_reset_pure.h','nvs_checked.h','vehicle_logic.h','preheat_runtime.h','can_busoff_persistence.h','can_usb_logger.h','continuous_ap_runtime.h','can_core.h'}
+  observed={'index_html.h','can_runtime.h','p4can_forward.h','vehicle_profile.h','web_api.h','s3xy_ble.h','p4_can.h','nvs_keep_ble_reset_pure.h','nvs_checked.h','vehicle_logic.h','preheat_runtime.h','can_busoff_persistence.h','can_usb_logger.h','can_core.h'}
   protected=[relative for relative in baseline['files']
              if relative.endswith(('.h','.c')) and not relative.startswith('tests/')
              and relative not in observed]

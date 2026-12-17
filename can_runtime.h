@@ -61,10 +61,10 @@ static void invalidateCanTxStateInternal(uint8_t invalidatedBusMask) {
     lastAcaMillis = 0;
     last280Millis = 0;
     gear118State = -1;
-    gear186State = -1;
     gear118Raw = TESLA_GEAR_INVALID;
-    gear186Raw = TESLA_GEAR_INVALID;
     gear118Ms = 0;
+    gear186State = -1;
+    gear186Raw = TESLA_GEAR_INVALID;
     gear186Ms = 0;
     summonGearSource = SUMMON_GEAR_NONE;
     summonGearObservedMs = 0;
@@ -110,7 +110,7 @@ static void invalidateCanTxStateInternal(uint8_t invalidatedBusMask) {
   // Keep an owned CENTER cleanup pending across controller recovery. The
   // scheduler will retry only after a fresh route-local MUX1 template arrives.
   tsl9InputRequestCancel(TSL9_INPUT_FAILURE_CAN_UNAVAILABLE_PURE, true);
-  continuousApResetForEpoch(barrierLocked ? canTxBarrierState.epoch : 0u);
+
   driverWindowLabResetRuntimeUnderTxBarrier();
   preheatRuntimeResetUnderTxBarrier();
   summonHeartbeatOverrideResetUnderTxBarrier();
@@ -376,11 +376,14 @@ static void p4CanDrainExtra() {
     gearHintDisplayObserveRaw(frame.bus,frame.can_id&0x1fffffffUL,frame.can_dlc,(frame.can_id&0x80000000UL)!=0,(frame.can_id&0x40000000UL)!=0,frame.data);
     if ((frame.can_id & 0xc0000000UL) != 0) continue;
     preheatRuntimeIngestPhysical(frame.bus, frame.can_id, frame.can_dlc, frame.data);
-    const uint32_t fsdEpoch=canTxEpochSnapshot(), fsdMs=(uint32_t)millis();
-    lightingObserve(frame.bus,frame.can_id,frame.can_dlc,frame.data,fsdEpoch,fsdMs);
-    fsdSettingsObserve(frame.bus,frame.can_id,frame.can_dlc,frame.data,fsdEpoch,fsdMs);
-    fsdSettingsExtra(frame,fsdEpoch,fsdMs);
-    chinaRestoreEcho(frame.bus,frame.can_id,frame.can_dlc,frame.data,fsdEpoch,fsdMs);
+    const uint32_t rxEpoch=canTxEpochSnapshot(), rxMs=(uint32_t)millis();
+    lightingObserve(frame.bus,frame.can_id,frame.can_dlc,frame.data,rxEpoch,rxMs);
+    doorHazardObserve(frame.bus,(uint16_t)(frame.can_id&0x7ffu),frame.data,frame.can_dlc,rxMs);
+    isaSuppressParty39B(frame,rxEpoch,rxMs);
+    hcEchoObserve(frame.bus,frame.can_id,frame.can_dlc,false,false,frame.data,rxEpoch,rxMs);
+    summonTestObserve(frame.bus,frame.can_id,frame.can_dlc,false,false,frame.data,rxEpoch,rxMs);
+    chinaRestoreEcho(frame.bus,frame.can_id,frame.can_dlc,frame.data,rxEpoch,rxMs);
+    eapNrObserve331(frame.bus,frame.can_id,frame.can_dlc,frame.data,rxEpoch,rxMs);
     if (p4CanOnline[p4CanBusExtra()]) p4CanExtraFresh = true;
     researchCaptureObserve(RESEARCH_CAPTURE_BUS_EXTRA, frame.can_id, frame.can_dlc, frame.data);
     driverMonitorCaptureObserve(2, frame.can_id, frame.can_dlc, frame.data);
@@ -517,16 +520,24 @@ static void canTaskNativeA(void* arg) {
         preheatRuntimeIngestPhysical(rxf.bus, rxf.can_id, rxf.can_dlc, rxf.data);
       if((rxf.can_id&0xc0000000UL)==0){
         lightingObserve(rxf.bus,rxf.can_id,rxf.can_dlc,rxf.data,countryRxEpoch,prefetchedRxMs[bi]);
-        fsdSettingsObserve(rxf.bus,rxf.can_id,rxf.can_dlc,rxf.data,countryRxEpoch,prefetchedRxMs[bi]);
-        fsdSettingsExtra(rxf,countryRxEpoch,prefetchedRxMs[bi]);
+        doorHazardObserve(rxf.bus,(uint16_t)(rxf.can_id&0x7ffu),rxf.data,rxf.can_dlc,prefetchedRxMs[bi]);
+        summonTestObserve(rxf.bus,rxf.can_id,rxf.can_dlc,false,false,rxf.data,countryRxEpoch,prefetchedRxMs[bi]);
+        isaSuppressParty39B(rxf,countryRxEpoch,prefetchedRxMs[bi]);
+        chinaRestoreEcho(rxf.bus,rxf.can_id,rxf.can_dlc,rxf.data,countryRxEpoch,prefetchedRxMs[bi]);
+        eapNrObserve331(rxf.bus,rxf.can_id,rxf.can_dlc,rxf.data,countryRxEpoch,prefetchedRxMs[bi]);
       }
+      if ((rxf.can_id & 0xC0000000UL) == 0)
+        seatObserve(rxf.bus, (uint16_t)(rxf.can_id & 0x7FFu), rxf.data,
+                    rxf.can_dlc, prefetchedRxMs[bi]);
       if (canUsbPassive()) continue;
       // All downstream Model YL decoders and TX decisions expect standard
       // 11-bit DATA frames. Aggregate telemetry still counts rejected frames.
       if ((rxf.can_id & 0xC0000000UL) != 0) continue;
       const uint16_t partyId = (uint16_t)(rxf.can_id & 0x7FF);
-      continuousApObserveStock(0, partyId, rxf.data, rxf.can_dlc, countryRxEpoch, prefetchedRxMs[bi]);
+
       canTxMarkFresh(CAN_TX_FRESH_PARTY); // physical CAN A fresh in this recovery epoch
+      hcEchoObserve(rxf.bus,rxf.can_id,rxf.can_dlc,false,false,rxf.data,countryRxEpoch,prefetchedRxMs[bi]);
+      dcasObserve(rxf.bus,rxf.can_id,rxf.can_dlc,(rxf.can_id&0x80000000u)!=0,(rxf.can_id&0x40000000u)!=0,rxf.data,countryRxEpoch,prefetchedRxMs[bi]);
       bootCaptureObservePartyFrame(partyId, rxf.can_dlc, rxf.data);
       researchCaptureObserveParty(partyId, rxf.can_dlc, rxf.data);
       driverMonitorCaptureObserve(DRIVER_MONITOR_BUS_A, partyId, rxf.can_dlc, rxf.data);
@@ -536,8 +547,6 @@ static void canTaskNativeA(void* arg) {
         countryOverrideObserve7ffCanA(rxf, countryRxEpoch);
       if (partyId == 0x238 && rxf.can_dlc == 8)
         countryOverrideObserve238CanA(rxf, countryRxEpoch);
-      if (partyId == 0x3FD && rxf.can_dlc == 8)
-        visionControlObserveBody(rxf, countryRxEpoch, prefetchedRxMs[bi]);
       if (activeCanAIsParty()) {
         // Party CAN on CAN A: Nag Killer is topology-gated. Keep YL-only
         // DAS/Summon/visual-debug behavior explicitly model-gated so selecting
@@ -567,6 +576,12 @@ static void canTaskNativeA(void* arg) {
         if (partyId == DOOR_SWITCH_ID && rxf.can_dlc >= 4)
           handle102LaneChangeCancel(rxf.data, rxf.can_dlc);
       }
+      // The YL profile receives VEH/0x229 on route A's PARTY controller,
+      // while standard profiles receive it on the BODY controller. Keep this
+      // observer outside the A topology branch so both routes yield to the
+      // driver's manual stalk action.
+      if (partyId == 0x229 && rxf.can_dlc >= 3)
+        feifanEapNrNoteGearStalk(rxf.data, rxf.can_dlc);
       }
       canTaskDiagnosticsEnterStagePure(canTaskNativeADiagnostics,
                                        CAN_TASK_STAGE_RECEIVE,
@@ -578,8 +593,9 @@ static void canTaskNativeA(void* arg) {
     canTaskDiagnosticsEnterStagePure(canTaskNativeADiagnostics,
                                      CAN_TASK_STAGE_SERVICE,
                                      (uint32_t)millis());
-    continuousApService(ContApRoute::BodyA);
+
     tsl9InputServiceCanA();
+    doorHazardTick((uint32_t)millis());
     if (activeProfileIsYl()) {
       P4_CAN_DIAG_SERVICE(p4CanBusExtra());
       p4CanDrainExtra();
@@ -711,19 +727,20 @@ static void canTaskTwai(void* arg) {
       // accounting, capture, and normal decoding. Preserve the existing d1
       // fail-open/manual-latch authorization policy inside the fast function.
       if (!canUsbPassive() && !f.extd && !f.rtr && f.data_length_code <= 8 && f.identifier <= 0x7ff)
-        continuousApObserveStock(1, (uint16_t)f.identifier, f.data, f.data_length_code, countryRxEpoch, stockRxMs);
+
       gearHintDisplayObserveRaw(p4CanBusB(),f.identifier,f.data_length_code,f.extd,f.rtr,f.data);
+      summonTestObserve(p4CanBusB(),f.identifier,f.data_length_code,f.extd,f.rtr,f.data,countryRxEpoch,stockRxMs);
       bool mux1StockClaimed = false;
       if (!canUsbPassive() && !f.extd && !f.rtr && f.data_length_code <= 8 && f.identifier <= 0x7ff && f.identifier == 0x3FD && f.data_length_code >= 8) {
         const uint8_t timingMux = readMuxID(f.data);
-        if (f.data_length_code == 8u && timingMux == 1u)
-          visionControlCacheStock(VISION_CONTROL_CHASSIS_PURE, f.data, countryRxEpoch, stockRxMs);
         const uint32_t r79FrameNowMs = (uint32_t)millis();
-        mux1StockClaimed = r79ProcessStockFrame(f, timingMux, r79FrameNowMs);
+        mux1StockClaimed = hcEchoObserve(p4CanBusB(),f.identifier,f.data_length_code,f.extd,f.rtr,f.data,countryRxEpoch,stockRxMs);
+        if(!mux1StockClaimed)mux1StockClaimed = r79ProcessStockFrame(f, timingMux, r79FrameNowMs);
       }
       if(!f.extd && !f.rtr) lightingObserve(p4CanBusB(),f.identifier,f.data_length_code,f.data,countryRxEpoch,stockRxMs);
+      if(!f.extd && !f.rtr) doorHazardObserve(p4CanBusB(),(uint16_t)f.identifier,f.data,f.data_length_code,stockRxMs);
       if(!f.extd && !f.rtr) chinaRestoreEcho(p4CanBusB(),f.identifier,f.data_length_code,f.data,countryRxEpoch,stockRxMs);
-      if(!f.extd && !f.rtr) fsdSettingsObserve(p4CanBusB(),f.identifier,f.data_length_code,f.data,countryRxEpoch,stockRxMs);
+      if(!f.extd && !f.rtr) eapNrObserve331(p4CanBusB(),f.identifier,f.data_length_code,f.data,countryRxEpoch,stockRxMs);
       // Keep the supervisor heartbeat alive even under sustained CAN B traffic.
       const uint32_t frameNow = (uint32_t)millis();
       canTaskTwaiHeartbeatMs = frameNow;
@@ -741,10 +758,20 @@ static void canTaskTwai(void* arg) {
       // Only standard 11-bit DATA frames may reach Tesla decoders or TX paths.
       if (!canUsbPassive() && !f.extd && !f.rtr && f.data_length_code <= 8 && f.identifier <= 0x7ff) {
         canTxMarkFresh(CAN_TX_FRESH_VH);
+      dcasObserve(p4CanBusB(),f.identifier,f.data_length_code,f.extd,f.rtr,f.data,countryRxEpoch,stockRxMs);
         bootCaptureObserveVhFrame(f.identifier, f.data_length_code);
         researchCaptureObserveVh((uint16_t)f.identifier, f.data_length_code, f.data);
         driverMonitorCaptureObserve(DRIVER_MONITOR_BUS_B, (uint16_t)f.identifier, f.data_length_code, f.data);
         switch (f.identifier) {
+        case SRU_ID_CAR:
+          if (activeCanBIsChassis()) sruObserveCar(f);
+          break;
+        case SRU_ID_PHONE:
+          if (activeCanBIsChassis()) sruHandlePhone(f);
+          break;
+        case SRU_ID_GOAL:
+          if (activeCanBIsChassis()) sruObserveGoal(f);
+          break;
         case UI_CHASSIS_CONTROL_ID:
           uiAutoLaneChangeObserveAndInjectCanB(f);
           break;
@@ -781,8 +808,9 @@ static void canTaskTwai(void* arg) {
         case 280:
           if (activeCanBIsChassis() && f.data_length_code >= 7) handle280(f.data);
           break;
-        case 390:
-          if (activeCanBIsChassis() && f.data_length_code >= 8) handle390(f.data);
+        case 390: // 0x186: standard R79 gear fallback, never a YL source.
+          if (activeCanBIsChassis() && !activeProfileIsYl() &&
+              f.data_length_code >= 3 && f.data_length_code <= 8) handle390(f.data);
           break;
         case 921:
           if (activeCanBIsChassis() && f.data_length_code >= 6) {
@@ -812,8 +840,7 @@ static void canTaskTwai(void* arg) {
             uint8_t mux = readMuxID(f.data);
             if (mux == 1) {
               r79LabObserve3fdMux1(f.data, f.data_length_code);
-              const bool ulcCloneClaimed = !mux1StockClaimed && injectUlcSnooze3fdMux1(f);
-              visionControlObserveStock(f, countryRxEpoch, mux1StockClaimed || ulcCloneClaimed, stockRxMs);
+              if (!mux1StockClaimed) injectUlcSnooze3fdMux1(f);
             } else if (mux == 0) injectTLSSC(f);
 
           }
@@ -862,8 +889,9 @@ static void canTaskTwai(void* arg) {
     preheatRuntimeTick();
     // R79 immediate/retry/periodic work always gets first access to the CAN-B
     // TX queue. TSL9 input assistance is intentionally lower priority.
-    continuousApService(ContApRoute::ChassisB);
+
     tsl9InputServiceCanB();
+    eapNrTick();
     const uint32_t captureNow = (uint32_t)millis();
     researchCaptureTick(captureNow);
     driverMonitorCaptureTick(captureNow);

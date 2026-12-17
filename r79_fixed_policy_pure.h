@@ -197,7 +197,8 @@ enum R79ApGateReasonPure : uint8_t {
   R79_AP_GATE_BLOCKED_PURE = 2,
   R79_AP_GATE_WAITING_PURE = 3,
   R79_AP_GATE_READY_PURE = 4,
-  R79_AP_GATE_UNKNOWN_PURE = 5
+  R79_AP_GATE_UNKNOWN_PURE = 5,
+  R79_AP_GATE_DISABLED_PURE = 6
 };
 
 struct R79ApGateConfigPure {
@@ -205,6 +206,7 @@ struct R79ApGateConfigPure {
   uint8_t mode;
   uint8_t delaySeconds;
   bool allowManualDriving = false;
+  bool blockTxInPark = false;
 };
 
 struct R79ApGateSessionPure {

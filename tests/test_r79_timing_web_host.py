@@ -319,10 +319,14 @@ with tempfile.TemporaryDirectory() as td:
 AP=r'''
 static bool labMenuEnabled=false,applyOk=true;
 static int applies=0;
-struct R79ApGateConfigPure{bool enabled;uint8_t mode;uint8_t delaySeconds;bool allowManualDriving;};
-static R79ApGateConfigPure applied={};
+struct R79ApGateConfigPure{bool enabled;uint8_t mode;uint8_t delaySeconds;bool allowManualDriving;bool blockTxInPark=false;};
+static R79ApGateConfigPure applied={},r79ApGateConfig={};
+static int stateMux=0;
+#define portENTER_CRITICAL(p) ((void)(p))
+#define portEXIT_CRITICAL(p) ((void)(p))
 bool r79DelayTextParsePure(const char*t,uint16_t maximum,uint16_t&out){
- if(!t||!*t)return false;uint32_t n=0;
+ if(!t||!*t)return false;
+ uint32_t n=0;
  for(;*t;++t){if(*t<'0'||*t>'9')return false;n=n*10+(*t-'0');if(n>maximum)return false;}
  out=(uint16_t)n;return true;
 }
@@ -334,9 +338,13 @@ int main(){
  assert(!labMenuEnabled);
  server.args={{"enabled","1"},{"mode","1"},{"delaySeconds","4"},{"allowManualDriving","0"}};
  httpR79ApControlUpdate();assert(server.status==200&&applies==1&&applied.enabled&&applied.mode==1&&applied.delaySeconds==4&&!applied.allowManualDriving);
- applyOk=false;httpR79ApControlUpdate();assert(server.status==503&&applies==2);
- server.args["delaySeconds"]="99";httpR79ApControlUpdate();assert(server.status==400&&applies==2);
- server.args.erase("enabled");httpR79ApControlUpdate();assert(server.status==400&&applies==2);
+ server.args["allowR79InPark"]="1";server.args["blockTxInPark"]="1";httpR79ApControlUpdate();assert(server.status==200&&applied.blockTxInPark);
+ server.args["blockTxInPark"]="garbage";int before=applies;httpR79ApControlUpdate();assert(server.status==400&&applies==before);
+ server.args["allowR79InPark"]="bad";server.args["blockTxInPark"]="1";httpR79ApControlUpdate();assert(server.status==200&&applied.blockTxInPark);server.args["allowR79InPark"]="1";
+ server.args.erase("blockTxInPark");r79ApGateConfig.blockTxInPark=true;httpR79ApControlUpdate();assert(server.status==200&&applied.blockTxInPark);
+ applyOk=false;httpR79ApControlUpdate();assert(server.status==503);int failedAt=applies;
+ server.args["delaySeconds"]="99";httpR79ApControlUpdate();assert(server.status==400&&applies==failedAt);
+ server.args.erase("enabled");httpR79ApControlUpdate();assert(server.status==400&&applies==failedAt);
  puts("PASS: promoted AP Control stores while LAB hidden, and retains field validation/apply failure handling");
 }
 '''

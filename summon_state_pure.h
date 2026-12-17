@@ -14,12 +14,12 @@ enum SummonBusMaskPure : uint8_t {
 
 struct SummonRoutePure {
   bool valid;
-  uint8_t gearBusMask;       // 0x118 primary and optional 0x186 fallback
+  uint8_t gearBusMask;       // 0x118 only
   uint8_t dasBusMask;        // 0x399 AP/DAS state
   uint8_t sprBusMask;        // 0x3F8 SPR
   uint8_t transportBusMask;  // 0x3FD R79 transport/template
   uint8_t requiredTxFreshMask;
-  bool allow186Fallback;
+  bool allow186Fallback;   // Deprecated API compatibility field; always false.
 };
 
 static inline SummonRoutePure summonRoutePure(uint8_t profileId, uint8_t topology) {
@@ -35,8 +35,7 @@ static inline SummonRoutePure summonRoutePure(uint8_t profileId, uint8_t topolog
     // V2.6 compatibility transport: only the bus carrying stock 0x3FD must
     // be fresh when R79 is emitted. Party remains the source of gear/AP state.
     r.requiredTxFreshMask = SUMMON_BUS_B;
-    // The YL 0x186 samples captured so far do not validate the generic
-    // data[2] gear mapping. Keep 0x118 authoritative until separately proven.
+    // All profiles use only the validated 0x118 gear field.
     r.allow186Fallback = false;
     return r;
   }
@@ -52,7 +51,7 @@ static inline SummonRoutePure summonRoutePure(uint8_t profileId, uint8_t topolog
     // Standard 3/Y Summon is self-contained on Chassis CAN. Body/Party CAN A
     // must not block remote-Summon R79 transport while it is still asleep.
     r.requiredTxFreshMask = SUMMON_BUS_B;
-    r.allow186Fallback = true;
+    r.allow186Fallback = false;
   }
   return r;
 }
@@ -89,7 +88,7 @@ static inline bool summonAgeFreshPure(uint32_t now, uint32_t observedMs,
 enum SummonGearSourcePure : uint8_t {
   SUMMON_GEAR_NONE = 0,
   SUMMON_GEAR_118 = 1,
-  SUMMON_GEAR_186 = 2
+  SUMMON_GEAR_186 = 2 // R79-only fallback on standard profiles.
 };
 
 struct SummonGearObservationPure {
@@ -136,13 +135,11 @@ static inline bool summonGearLatchApplyDecisionPure(
 
 static inline SummonGearDecisionPure summonFreshGearPure(
     uint32_t now, const SummonGearObservationPure &gear118,
-    const SummonGearObservationPure &gear186, bool allow186Fallback,
     uint32_t freshnessMs) {
   SummonGearDecisionPure r = {};
   r.source = SUMMON_GEAR_NONE;
 
-  // 0x118 is the primary source. 0x186 is fallback only; it must never
-  // override a still-fresh valid 0x118 observation just because it arrived later.
+  // Only 0x118 can supply a fresh gear/PARK decision.
   if (gear118.valid && gear118.state >= 0 &&
       summonAgeFreshPure(now, gear118.observedMs, freshnessMs)) {
     r.valid = true;
@@ -152,16 +149,29 @@ static inline SummonGearDecisionPure summonFreshGearPure(
     return r;
   }
 
-  if (allow186Fallback && gear186.valid && gear186.state >= 0 &&
-      summonAgeFreshPure(now, gear186.observedMs, freshnessMs)) {
-    r.valid = true;
-    r.parked = gear186.state == 1;
-    r.source = SUMMON_GEAR_186;
-    r.observedMs = gear186.observedMs;
-  }
   return r;
 }
 
+
+// Restore the reference 0x186 fallback for R79 only. Other gear consumers
+// keep using summonFreshGearPure (0x118 exclusively).
+static inline SummonGearDecisionPure r79FreshGearPure(
+    uint8_t profileId, uint8_t topology, uint32_t now,
+    const SummonGearObservationPure &gear118,
+    const SummonGearObservationPure &gear186, uint32_t freshnessMs) {
+  SummonGearDecisionPure gear = summonFreshGearPure(now, gear118, freshnessMs);
+  if (gear.valid) return gear; // A fresh 0x118 always wins.
+  const SummonRoutePure route = summonRoutePure(profileId, topology);
+  if (route.valid && profileId != VEHICLE_MODEL_YL &&
+      gear186.valid && gear186.state >= 0 &&
+      summonAgeFreshPure(now, gear186.observedMs, freshnessMs)) {
+    gear.valid = true;
+    gear.parked = gear186.state == 1;
+    gear.source = SUMMON_GEAR_186;
+    gear.observedMs = gear186.observedMs;
+  }
+  return gear;
+}
 
 // v3.6 R79 policy: injection is default-on after a stock template exists.
 // It is suspended only when manual driving is positively confirmed in Drive
@@ -197,11 +207,15 @@ static inline uint8_t summonTxPriorityStatePure(
   return SUMMON_PRIORITY_NORMAL;
 }
 
-// Legacy name: this only authorizes bounded retry scheduling, never FIFO clears.
-// PARK_STANDBY is derived from fresh real P; final R79 permission still applies.
+// v3.29.3 recovery policy: only Summon READY/ACTIVE permits purge or retries.
 static inline bool summonPriorityAllowsR79FlushPure(uint8_t state) {
-  return state == SUMMON_PRIORITY_PARK_STANDBY ||
-      state == SUMMON_PRIORITY_READY || state == SUMMON_PRIORITY_ACTIVE;
+  return state == SUMMON_PRIORITY_READY || state == SUMMON_PRIORITY_ACTIVE;
+}
+
+// Legacy v3.29.3 timeout recovery may clear the TX queue only in Summon.
+// Fresh P still permits bounded retries, but never a destructive queue clear.
+static inline bool summonPriorityAllowsR79QueueClearPure(uint8_t state) {
+  return state == SUMMON_PRIORITY_READY || state == SUMMON_PRIORITY_ACTIVE;
 }
 
 static inline bool summonPriorityNonR79AdmissionPure(
@@ -317,8 +331,7 @@ static inline const char *r79TxReasonNamePure(uint8_t reason) {
 //   * boot begins PARK-open;
 //   * 0x118 P opens, D/R/N closes;
 //   * after 0x118 silence > timeout, PARK opens again;
-//   * 0x186 may update gear only when 0x118 is absent/stale and the profile
-//     explicitly validates that fallback;
+//   * Only 0x118 updates gear; 0x186 never participates.
 //   * any non-zero SPR latches until ACA drops or PARK is seen with ACA inactive;
 //   * AP state remains separate from the confirmed Summon RX session.
 struct SummonV26CompatStatePure {
@@ -356,20 +369,7 @@ static inline void summonV26CompatApply118Pure(
   }
 }
 
-static inline void summonV26CompatApply186Pure(
-    SummonV26CompatStatePure &s, int8_t gearState, uint32_t now,
-    uint32_t timeoutMs, bool allowFallback) {
-  if (!allowFallback || gearState < 0) return;
-  const bool primaryAbsentOrStale =
-      s.last118Ms == 0 || (uint32_t)(now - s.last118Ms) > timeoutMs;
-  if (!primaryAbsentOrStale) return;
 
-  s.parked = gearState == 1;
-  if (gearState == 1 && !s.acaActive) {
-    s.summoning = false;
-    s.sprSeen = false;
-  }
-}
 
 static inline void summonV26CompatApplySprPure(
     SummonV26CompatStatePure &s, uint8_t sprRaw) {

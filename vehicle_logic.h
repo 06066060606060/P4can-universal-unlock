@@ -1,5 +1,4 @@
 #include "tesla_can_fields_pure.h"
-#include "vision_speed_control_pure.h"
 #pragma once
 #include "can_error_diag_macros.h"
 
@@ -33,7 +32,8 @@ enum R79RuntimeTxState : uint8_t {
   R79_TX_STATE_ADMIN_HOLD = 4,
   R79_TX_STATE_AP_BLOCKED = 5,
   R79_TX_STATE_AP_WAIT = 6,
-  R79_TX_STATE_AP_UNKNOWN = 7
+  R79_TX_STATE_AP_UNKNOWN = 7,
+  R79_TX_STATE_DISABLED = 8
 };
 
 struct R79RuntimeStatus {
@@ -66,14 +66,6 @@ static constexpr uint32_t R79_AP_DAS_FRESH_MS = 3000u;
 static portMUX_TYPE r79LabMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint8_t r79Bit18Policy = R79_BIT18_DEFAULT_PURE;
 static volatile bool r79Hw3Enabled = false;
-static volatile bool visionControlRequestDisabledState = false;
-static volatile uint8_t visionControlBus = VISION_CONTROL_CHASSIS_PURE;
-static VisionControlStockPure visionControlStock[2] = {};
-static volatile uint32_t visionControlTxOk = 0u, visionControlTxFail = 0u;
-static volatile uint32_t visionControlGeneration = 1u;
-static bool visionControlApplyFinal(uint8_t *data, uint8_t bus);
-static void visionControlRecordTx(bool changed, uint8_t bus, bool ok);
-static void visionControlCacheStock(uint8_t bus, const uint8_t *raw, uint32_t epoch, uint32_t receivedMs);
 static volatile uint8_t r79Mode1TxWaitMode = R79_MODE1_WAIT_DEFAULT_PURE;
 static volatile bool r79Mode1ReinjectEnabled = true;
 static volatile uint32_t r79Mode1PostMux2Generation = 1u;
@@ -139,9 +131,7 @@ static bool r79LabTransmitOnce(const uint8_t *stock, uint32_t now,
                                uint8_t txKind, esp_err_t *errOut = nullptr,
                                uint16_t waitMs = R79_FIXED_FAST_WAIT_MS_PURE,
                                const volatile uint32_t *generation = nullptr,
-                               uint32_t expectedGeneration = 0u,
-                               const uint32_t *hardDeadline = nullptr,
-                               const uint32_t *retryAuthorityGeneration = nullptr);
+                               uint32_t expectedGeneration = 0u);
 
 // ═══════════════════════════════════════════════════════════════
 // SUMMON MONITOR / VH OVERLAYS (CAN B - TWAI)
@@ -174,19 +164,16 @@ static bool ulcSnoozeApplyFinal(uint8_t *data, uint32_t &requestExpire);
 static void ulcSnoozeRecordFinal(bool applied, uint32_t requestExpire, esp_err_t err);
 
 // This helper is only used for physical CAN B clones. Body never overlays CAN B.
-// The display-only/DMS/ULC stock clones use the ordinary epoch/freshness and
+// The DMS/ULC stock clones use the ordinary epoch/freshness and
 // non-Summon admission rules. They never apply the R79 bit18/19/47 transform.
 // Admit only onto idle hardware: a queued stock clone can outlive a later R79 TX.
 static esp_err_t mux1DisplayTransmit(const twai_message_t *msg,
                                      uint32_t expectedEpoch,
                                      uint8_t requiredFreshMask,
-                                     bool requireVisionChange,
-                                     uint32_t receivedMs = (uint32_t)millis(),
-                                     bool requireDms = false, bool requireUlc = false) {
+                                     bool requireDms) {
   if (!msg || msg->extd || msg->rtr || msg->identifier != 0x3FDu ||
       msg->data_length_code != 8u || readMuxID(msg->data) != 1u) return ESP_ERR_INVALID_ARG;
   uint8_t diagnosticReason = p4_r79_timing::NONE;
-  const uint32_t displayGeneration = __atomic_load_n(&r79ApGateGeneration, __ATOMIC_ACQUIRE);
   if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) {
     p4R79TimingGateRejected(p4CanBusB(), msg, 0u, ESP_ERR_INVALID_STATE, p4_r79_timing::BARRIER_BUSY, p4CanReadinessMask());
     return ESP_ERR_INVALID_STATE;
@@ -198,24 +185,15 @@ static esp_err_t mux1DisplayTransmit(const twai_message_t *msg,
       p4_r79_timing::check(vehicleProfileTopologyValid(activeVehicleProfile, activeVehicleTopology), p4_r79_timing::INVALID_PROFILE, diagnosticReason) &&
       p4_r79_timing::check(canTxBarrierAllowsMaskedPure(canTxBarrierState, expectedEpoch, requiredFreshMask), p4_r79_timing::REQUIRED_FRESHNESS, diagnosticReason) &&
       p4_r79_timing::check(twaiNonSummonAdmissionOpen(), p4_r79_timing::NON_SUMMON_ADMISSION, diagnosticReason)) {
-    const bool displayGenerationValid = displayGeneration ==
-        __atomic_load_n(&r79ApGateGeneration, __ATOMIC_ACQUIRE);
-    const bool stockFresh = (uint32_t)((uint32_t)millis() - receivedMs) <= VISION_CONTROL_FRESH_MS_PURE;
-    const bool visionChanged = stockFresh && visionControlApplyFinal(out.data, VISION_CONTROL_CHASSIS_PURE);
     const bool dmsChanged = r79DmsApplyFinal(out.data);
     uint32_t ulcRequestExpire = 0u;
     const bool ulcApplied = ulcSnoozeApplyFinal(out.data, ulcRequestExpire);
-    if (p4_r79_timing::check((!requireUlc || ulcApplied), p4_r79_timing::NO_OVERLAY_CHANGE, diagnosticReason) &&
-        p4_r79_timing::check((!requireDms || dmsChanged), p4_r79_timing::NO_OVERLAY_CHANGE, diagnosticReason) &&
-        p4_r79_timing::check((!requireVisionChange || (displayGenerationValid && visionChanged)),
-            !displayGenerationValid ? p4_r79_timing::GENERATION_CHANGED :
-            !stockFresh ? p4_r79_timing::STOCK_TOO_OLD : p4_r79_timing::NO_OVERLAY_CHANGE, diagnosticReason)) {
+    if (p4_r79_timing::check(requireDms ? dmsChanged : ulcApplied,
+                             p4_r79_timing::NO_OVERLAY_CHANGE, diagnosticReason)) {
       timingDriverCalled = true;
       err = p4CanSendMux1B(&out);
       ulcSnoozeRecordFinal(ulcApplied, ulcRequestExpire, err);
       canBTraceRecordTx(&out, err);
-
-      visionControlRecordTx(visionChanged, VISION_CONTROL_CHASSIS_PURE, err == ESP_OK);
     }
   }
   xSemaphoreGive(canTxBarrierMutex);
@@ -263,10 +241,7 @@ static void isaSuppressionControlSnapshot(bool &enabledOut,
 }
 
 static bool isaSuppressionControlActive() {
-  bool apValid, apActive;
-  nagApGateSnapshot(apValid, apActive);
-  return isaSuppressionControlSnapshot() && activeProfileIsaSuppressionSupported() &&
-      apValid && apActive;
+  return isaSuppressionControlSnapshot() && activeProfileIsaSuppressionSupported();
 }
 
 static bool r79DmsControlActive() {
@@ -278,7 +253,8 @@ static bool r79DmsControlActive() {
 }
 
 static inline bool r79DmsApplyFinal(uint8_t *data) {
-  return r79DmsApplyFinalOverlayPure(data, r79DmsControlActive());
+  const bool changed=r79DmsApplyFinalOverlayPure(data, r79DmsControlActive());
+  return changed;
 }
 
 static const char* r79RuntimeStateName(uint8_t state) {
@@ -291,6 +267,7 @@ static const char* r79RuntimeStateName(uint8_t state) {
     case R79_TX_STATE_AP_BLOCKED: return "AP BLOCKED";
     case R79_TX_STATE_AP_WAIT: return "AP WAIT";
     case R79_TX_STATE_AP_UNKNOWN: return "AP UNKNOWN";
+    case R79_TX_STATE_DISABLED: return "DISABLED";
     default: return "UNKNOWN";
   }
 }
@@ -453,12 +430,13 @@ static constexpr uint32_t SUMMON_ACA_FRESH_MS = 750;
 static constexpr uint32_t SUMMON_SPR_FRESH_MS = 2500;
 
 // Raw gear observations used by both Summon diagnostics and the R79 manual
-// suppression latch. 0x118 is primary; 0x186 is profile-gated fallback.
+// suppression latch. 0x118 is the only gear/PARK source.
 static volatile int8_t gear118State = -1;
-static volatile int8_t gear186State = -1;
 static volatile uint8_t gear118Raw = TESLA_GEAR_INVALID;
-static volatile uint8_t gear186Raw = TESLA_GEAR_INVALID;
 static volatile uint32_t gear118Ms = 0;
+// Standard-profile R79 fallback only; never updates global Park/Summon inputs.
+static volatile int8_t gear186State = -1;
+static volatile uint8_t gear186Raw = TESLA_GEAR_INVALID;
 static volatile uint32_t gear186Ms = 0;
 
 // v3.6b2: once manual D/R is positively confirmed, keep R79 suspended across
@@ -472,7 +450,6 @@ static bool r79PostApOffHold = false;
 static volatile uint32_t sumTxOk     = 0;
 static volatile uint32_t sumTxFail   = 0;
 static volatile uint32_t sumRx280    = 0;
-static volatile uint32_t sumRx390    = 0;
 static volatile uint32_t sumRx921    = 0;
 static volatile uint32_t sumRx1016   = 0;
 // ═══════════════════════════════════════════════════════════════
@@ -1354,17 +1331,11 @@ static SummonRoutePure activeSummonRoute() {
   return summonRoutePure(activeVehicleProfile, activeVehicleTopology);
 }
 
-// stateMux must already be held when calling this helper. 0x118 is primary;
-// 0x186 is a profile-gated fallback only after 0x118 becomes invalid/stale.
+// stateMux must already be held. Gear/PARK comes exclusively from 0x118.
 static SummonGearDecisionPure summonFreshGearDecisionLocked(uint32_t now) {
-  const SummonRoutePure route = activeSummonRoute();
   const SummonGearObservationPure gear118 = {
       gear118State, gear118Ms, gear118State >= 0};
-  const SummonGearObservationPure gear186 = {
-      gear186State, gear186Ms, gear186State >= 0};
-  return summonFreshGearPure(now, gear118, gear186,
-                             route.valid && route.allow186Fallback,
-                             SUMMON_GEAR_FRESH_MS);
+  return summonFreshGearPure(now, gear118, SUMMON_GEAR_FRESH_MS);
 }
 
 // Publish decoded evidence, not authorization. Signal timestamps let the export
@@ -1377,14 +1348,10 @@ static void p4PublishVehicleDiagnosticContext(uint32_t now) {
   const SummonGearDecisionPure gear = summonFreshGearDecisionLocked(now);
   context.gearValid = gear.valid;
   context.gearSource = gear.valid ? gear.source :
-      gear118State >= 0 ? SUMMON_GEAR_118 :
-      gear186State >= 0 ? SUMMON_GEAR_186 : SUMMON_GEAR_NONE;
+      uint8_t(gear118State >= 0 ? SUMMON_GEAR_118 : SUMMON_GEAR_NONE);
   if (context.gearSource == SUMMON_GEAR_118) {
     context.gear = gear118Raw;
     context.gearObservedMs = gear118Ms;
-  } else if (context.gearSource == SUMMON_GEAR_186) {
-    context.gear = gear186Raw;
-    context.gearObservedMs = gear186Ms;
   }
   context.apState = dasAutopilotState4;
   context.apValid = dasAutopilotStateValid;
@@ -1402,10 +1369,19 @@ static void p4PublishVehicleDiagnosticContext(uint32_t now) {
   portEXIT_CRITICAL(&stateMux);
 }
 
-// stateMux must already be held. A fresh decoded 0x118 is primary; Standard
-// 3/Y may use its validated 0x186 fallback only when 0x118 is stale.
+// stateMux must already be held. Standard R79 may fall back to fresh 0x186.
+static SummonGearDecisionPure r79FreshGearDecisionLocked(uint32_t now) {
+  const SummonGearObservationPure primary = {
+      gear118State, gear118Ms, gear118State >= 0};
+  const SummonGearObservationPure fallback = {
+      gear186State, gear186Ms, gear186State >= 0};
+  return r79FreshGearPure(activeVehicleProfile, activeVehicleTopology, now,
+                         primary, fallback, SUMMON_GEAR_FRESH_MS);
+}
+
+// stateMux must already be held. 0x118 takes precedence over the R79 fallback.
 static bool r79FreshGearRawLocked(uint32_t now, uint8_t &rawOut) {
-  const SummonGearDecisionPure gear = summonFreshGearDecisionLocked(now);
+  const SummonGearDecisionPure gear = r79FreshGearDecisionLocked(now);
   if (!gear.valid) return false;
   if (gear.source == SUMMON_GEAR_118) rawOut = gear118Raw;
   else if (gear.source == SUMMON_GEAR_186) rawOut = gear186Raw;
@@ -1413,6 +1389,9 @@ static bool r79FreshGearRawLocked(uint32_t now, uint8_t &rawOut) {
   return rawOut == TESLA_GEAR_P || rawOut == TESLA_GEAR_R ||
          rawOut == TESLA_GEAR_N || rawOut == TESLA_GEAR_D;
 }
+
+
+
 
 // Reuse an owned TX barrier; otherwise acquire it before cancellation. No CAN I/O.
 // Fresh one-sided ACA/SPR evidence is used only to avoid entering manual
@@ -1461,6 +1440,7 @@ static bool r79ApDasFreshLocked(uint32_t now) {
 }
 
 static R79ApGateDecisionPure r79ApGateDecisionLocked(uint32_t now) {
+  if(p4CanParkBlocksR79())return {false,R79_AP_GATE_DISABLED_PURE,0u};
   return r79ApGateDecisionPure(
       r79ApGateConfig, r79ApGateSession, now, r79ApDasFreshLocked(now),
       dasStateApActivePure(dasAutopilotStateValid, dasAutopilotState4));
@@ -1486,7 +1466,7 @@ static void r79NativeRetryPermissionPublishLocked(uint32_t now) {
       (!allowed || (int32_t)(now - previousDeadline) > 0))
     __atomic_add_fetch(&r79NativeRetryGeneration, 1u, __ATOMIC_ACQ_REL);
   if (allowed) {
-    const SummonGearDecisionPure gear = summonFreshGearDecisionLocked(now);
+    const SummonGearDecisionPure gear = r79FreshGearDecisionLocked(now);
     const uint32_t gearDeadline = gear.observedMs + SUMMON_GEAR_FRESH_MS;
     const uint32_t dasDeadline = lastDASStatusMillis + R79_AP_DAS_FRESH_MS;
     const uint32_t deadline = (int32_t)(gearDeadline - dasDeadline) < 0
@@ -1501,8 +1481,8 @@ static void r79NativeRetryPermissionPublishLocked(uint32_t now) {
 static bool r79RetryGuardCapture(p4_twai_priority_guard_t &guard, uint32_t now,
                                   const uint32_t *expected = nullptr) {
   portENTER_CRITICAL(&stateMux);
-  bool allowed = !expected &&
-      summonPriorityAllowsR79FlushPure(summonPriorityStateLocked(now));
+  bool allowed = !p4CanParkBlocksR79() && !expected &&
+      summonPriorityAllowsR79QueueClearPure(summonPriorityStateLocked(now));
   if (!allowed) {
     r79NativeRetryPermissionPublishLocked(now);
     allowed = r79NativeRetryAllowed && (!expected || *expected ==
@@ -1519,12 +1499,7 @@ static bool r79RetryGuardCapture(p4_twai_priority_guard_t &guard, uint32_t now,
 }
 
 static bool r79RetryEligible(uint32_t now) {
-  portENTER_CRITICAL(&stateMux);
-  const uint8_t priority = summonPriorityStateLocked(now);
-  const bool eligible = summonPriorityAllowsR79FlushPure(priority) ||
-      r79RetryApAllowedLocked(now);
-  portEXIT_CRITICAL(&stateMux);
-  return eligible;
+  return summonPriorityAllowsR79QueueClearPure(summonPriorityStateSnapshot(now));
 }
 
 static void r79NativeApPermissionPublishLocked(uint32_t now) {
@@ -1560,6 +1535,7 @@ static uint32_t r79ApGateGenerationSnapshot() {
 
 static const char *r79ApGateReasonName(uint8_t reason) {
   switch (reason) {
+    case R79_AP_GATE_DISABLED_PURE: return "DISABLED";
     case R79_AP_GATE_BYPASS_PURE: return "BYPASS";
     case R79_AP_GATE_NON_AP_PURE: return "NON_AP";
     case R79_AP_GATE_BLOCKED_PURE: return "AP_BLOCKED";
@@ -1571,6 +1547,7 @@ static const char *r79ApGateReasonName(uint8_t reason) {
 
 static void updateR79ManualSuppressionLocked(
     uint32_t now, bool txBarrierAlreadyHeld) {
+  p4CanObserveParkSummon(gateSummoning);
   uint8_t gearRaw = TESLA_GEAR_INVALID;
   const bool gearValid = r79FreshGearRawLocked(now, gearRaw);
   const bool dasValid = dasAutopilotStateValid;
@@ -1587,7 +1564,8 @@ static void updateR79ManualSuppressionLocked(
       gateSummoning, remoteStartupEvidence);
   const bool authorizationOpen = r79TxDecisionPure(
       apActive, gateSummoning, r79ManualSuppression,
-      r79ApGateConfig.allowManualDriving).txEnabled && !r79PostApOffHold;
+      r79ApGateConfig.allowManualDriving).txEnabled && !r79PostApOffHold &&
+      !p4CanParkBlocksR79() && !hcEchoOwns(p4CanBusB());
   // Revoke admitted R79 priority work when manual driving or AP exit closes authorization.
   if (!authorizationOpen && __atomic_load_n(
           &countryOverrideR79AuthorizationOpen, __ATOMIC_ACQUIRE))
@@ -1650,7 +1628,11 @@ static R79RuntimeStatus r79RuntimeStatusSnapshot(uint32_t now) {
   out.decision = r79TxDecisionPure(apActive, out.summonSessionActive, manual, allowManualDriving);
   out.decision.txEnabled = out.decision.txEnabled && !out.postApOffHold;
 
-  if (canTxAdministrativeHold) out.state = R79_TX_STATE_ADMIN_HOLD;
+  if (out.apGate.reason == R79_AP_GATE_DISABLED_PURE) {
+    out.decision.txEnabled = false;
+    out.state = R79_TX_STATE_DISABLED;
+  }
+  else if (canTxAdministrativeHold) out.state = R79_TX_STATE_ADMIN_HOLD;
   else if (!twaiReady) out.state = R79_TX_STATE_CAN_OFFLINE;
   else if (!stockValid) out.state = R79_TX_STATE_WAIT_TEMPLATE;
   else if (!out.decision.txEnabled) out.state = R79_TX_STATE_SUSPENDED;
@@ -2596,8 +2578,12 @@ static Tsl9InputInputsPure tsl9InputInputsSnapshot(uint32_t now,
              : TSL9_INPUT_PATTERN_FOUR_STEP_PURE)
       : TSL9_INPUT_PATTERN_FOUR_STEP_PURE;
   in.warningEdgeOnly = torqueSelected;
+  in.completeSequenceOnWarningClear = tsl9Selected;
   return in;
 }
+
+static bool tsl9ValidateCanA(struct CanFrame *, void *) { return true; }
+static bool tsl9ValidateCanB(twai_message_t *, void *) { return true; }
 
 static bool tsl9InputSendCanA(const struct CanFrame &stock,
                               const Tsl9InputCommandPure &command) {
@@ -2606,7 +2592,7 @@ static bool tsl9InputSendCanA(const struct CanFrame &stock,
   const uint32_t txEpoch = canTxEpochSnapshot();
   esp_err_t err = ESP_FAIL;
   Tsl9InputCommandPure prepared = command;
-  const bool attempted = canTxNativeASendValidated(&out, txEpoch, continuousApValidateNagCanA, &prepared, err);
+  const bool attempted = canTxNativeASendValidated(&out, txEpoch, tsl9ValidateCanA, &prepared, err);
   return attempted && err == ESP_OK;
 }
 
@@ -2617,7 +2603,7 @@ static bool tsl9InputSendCanB(const twai_message_t &stock,
   const uint32_t txEpoch = canTxEpochSnapshot();
   Tsl9InputCommandPure prepared = command;
   const esp_err_t err = canTxTwaiTransmitValidated(
-      &out, txEpoch, CAN_TX_FRESH_VH, continuousApValidateNagCanB, &prepared);
+      &out, txEpoch, CAN_TX_FRESH_VH, tsl9ValidateCanB, &prepared);
   researchCaptureObserveTxVh((uint16_t)out.identifier, out.data_length_code,
                              out.data, err == ESP_OK);
   return err == ESP_OK;
@@ -2665,14 +2651,12 @@ static void tsl9InputServiceRoute(bool onBodyCanA, const Frame &cached,
 }
 
 static void tsl9InputServiceCanA() {
-  if (continuousApOwnsInputRoute(ContApRoute::BodyA)) return;
   if (!activeProfileTsl9InputOnBodyCanA()) return;
   tsl9InputServiceRoute(true, tsl9InputCanATemplate, tsl9InputCanATemplateValid,
       tsl9InputCanATemplateMs, tsl9InputSendCanA);
 }
 
 static void tsl9InputServiceCanB() {
-  if (continuousApOwnsInputRoute(ContApRoute::ChassisB)) return;
   if (activeProfileTsl9InputOnBodyCanA() ||
       !activeProfileTsl9InputSupported()) return;
   tsl9InputServiceRoute(false, tsl9InputCanBTemplate, tsl9InputCanBTemplateValid,
@@ -2948,6 +2932,7 @@ static void handle280(const uint8_t *data) {
         gear118State = (int8_t)gs;
         gear118Raw = gear;
         gear118Ms = now;
+        p4CanObserveParkGear(gear == TESLA_GEAR_P);
     }
 
     SummonV26CompatStatePure compat = {
@@ -2967,40 +2952,24 @@ static void handle280(const uint8_t *data) {
     pedalMapClearSessionOnParkTransition(prevGs, gs);
 }
 
+
+
+// Called only for standard CAN B / CHASSIS data frames (DLC >= 3).
 static void handle390(const uint8_t *data) {
-    if (!data) return;
-    sumRx390++;
-    const uint32_t now = (uint32_t)millis();
+    if (!data || !activeCanBIsChassis() || activeProfileIsYl()) return;
     const uint8_t gear = readVehicleGear(data);
     const int gs = gearState(gear);
-    if (gs < 0) {
-      return;
-    }
-
-    int prevGs;
-    const bool countryBarrierLocked = countryOverrideAuthorizationBarrierLock();
+    if (gs < 0) return;
+    const uint32_t now = (uint32_t)millis();
+    const bool barrierLocked = countryOverrideAuthorizationBarrierLock();
     portENTER_CRITICAL(&stateMux);
-    prevGs = gear186State;
     gear186State = (int8_t)gs;
     gear186Raw = gear;
     gear186Ms = now;
-
-    SummonV26CompatStatePure compat = {
-        gateParked, gateSummoning, lastAca, sprSeen, last280Millis};
-    const SummonRoutePure route = activeSummonRoute();
-    summonV26CompatApply186Pure(
-        compat, (int8_t)gs, now, PARKED_TIMEOUT_MS,
-        route.valid && route.allow186Fallback);
-    gateParked = compat.parked;
-    gateSummoning = compat.summoning;
-    lastAca = compat.acaActive;
-    sprSeen = compat.sprSeen;
-    last280Millis = compat.last118Ms;
-
-    refreshSummonDerivedStateLocked(now, countryBarrierLocked);
+    // Preserve the strict AP-OFF hold and all existing R79 authorization checks.
+    updateR79ManualSuppressionLocked(now, barrierLocked);
     portEXIT_CRITICAL(&stateMux);
-    countryOverrideAuthorizationBarrierUnlock(countryBarrierLocked);
-    pedalMapClearSessionOnParkTransition(prevGs, gs);
+    countryOverrideAuthorizationBarrierUnlock(barrierLocked);
 }
 
 static void handle921(const uint8_t *data, uint8_t dlc) {
@@ -3030,6 +2999,11 @@ static void handle921(const uint8_t *data, uint8_t dlc) {
     apDisplayObserveValidPure(apDisplayHold, dasState4);
     dasAutoLaneChangeState = alcState;
     dasAutoLaneChangeStateValid = alcValid;
+    const bool laneChange = nagLaneChangeObservePure(
+        nagLaneChangeInProgress, dasState4, alcValid, alcState);
+    if (nagLaneChangePauseEnabled && laneChange != nagLaneChangeInProgress)
+      p4_twai_set_party_370_pause(laneChange);
+    nagLaneChangeInProgress = laneChange;
     lastDASStatusMillis = now;
     refreshSummonDerivedStateLocked(now, countryBarrierLocked);
     portEXIT_CRITICAL(&stateMux);
@@ -3522,162 +3496,6 @@ static bool lab3f8AnyOverrideSelected() {
            ulcOff != LAB3F8_STOCK || noConfirm || autoLc293;
 }
 
-static bool visionControlSupported() {
-  return vehicleProfileTopologyValid(activeVehicleProfile, activeVehicleTopology);
-}
-
-static bool visionControlBusSupported(uint8_t bus) {
-  return visionControlBusSupportedPure(activeVehicleProfile, activeVehicleTopology, bus);
-}
-
-static uint8_t visionControlBusSnapshot() {
-  portENTER_CRITICAL(&r79LabMux);
-  const uint8_t bus = visionControlBus;
-  portEXIT_CRITICAL(&r79LabMux);
-  return bus;
-}
-
-static bool visionControlRequestDisabled() {
-  portENTER_CRITICAL(&r79LabMux);
-  const bool disabled = visionControlRequestDisabledState;
-  portEXIT_CRITICAL(&r79LabMux);
-  return disabled;
-}
-
-static void visionControlCacheStock(uint8_t bus, const uint8_t *raw,
-                                    uint32_t epoch, uint32_t receivedMs) {
-  if (!visionControlBusSupported(bus)) return;
-  portENTER_CRITICAL(&r79LabMux);
-  VisionControlStockPure &stock = visionControlStock[bus];
-  stock.valid = true; memcpy(stock.raw, raw, 8u);
-  stock.lastMs = receivedMs; stock.epoch = epoch;
-  stock.profile = activeVehicleProfile; stock.topology = activeVehicleTopology; ++stock.rx;
-  portEXIT_CRITICAL(&r79LabMux);
-}
-
-// Caller holds the shared TX barrier. No lookup of a different physical bus.
-static bool visionControlGateOpen(uint8_t bus, uint32_t now) {
-  if (bus > 1u || !visionControlBusSupported(bus)) return false;
-  bool selected; uint8_t configured; VisionControlStockPure stock;
-  portENTER_CRITICAL(&r79LabMux);
-  selected = visionControlRequestDisabledState; configured = visionControlBus;
-  stock = visionControlStock[bus];
-  portEXIT_CRITICAL(&r79LabMux);
-  bool apValid; uint8_t apState; uint32_t apMs;
-  portENTER_CRITICAL(&stateMux);
-  apValid = dasAutopilotStateValid; apState = dasAutopilotState4; apMs = lastDASStatusMillis;
-  portEXIT_CRITICAL(&stateMux);
-  const uint8_t mask = bus == 0u ? CAN_TX_FRESH_VH : CAN_TX_FRESH_PARTY;
-  const bool transport = !canTxAdministrativeHold && (bus == 0u ? twaiReady : nativeAReady) &&
-      canTxBarrierAllowsMaskedPure(canTxBarrierState, stock.epoch, mask);
-  const bool stockValid = stock.valid && stock.profile == activeVehicleProfile &&
-      stock.topology == activeVehicleTopology;
-  return configured == bus && visionControlGatePure(selected, true, true,
-      transport, apValid, apState, now, apMs, stockValid, stock.lastMs);
-}
-
-static bool visionControlApplyFinal(uint8_t *data, uint8_t bus) {
-  const uint32_t now = (uint32_t)millis();
-  return visionControlApplyPure(data, 8u, visionControlGateOpen(bus, now));
-}
-
-static void visionControlRecordTx(bool changed, uint8_t bus, bool ok) {
-  if (!changed) return;
-  portENTER_CRITICAL(&r79LabMux);
-  if (bus == visionControlBus) {
-    if (ok) ++visionControlTxOk; else ++visionControlTxFail;
-  }
-  portEXIT_CRITICAL(&r79LabMux);
-}
-
-static void visionControlCfgLoad() {
-  Preferences p; uint16_t selection = 0u;
-  if (p.begin("labv3fd", true)) { selection = p.getUShort("selection", 0u); p.end(); }
-  if ((selection & (uint16_t)~0x0101u) != 0u) selection = 0u;
-  uint8_t bus = (uint8_t)(selection >> 8);
-  if (activeVehicleProfile == VEHICLE_MODEL_YL) bus = VISION_CONTROL_CHASSIS_PURE;
-  portENTER_CRITICAL(&r79LabMux);
-  visionControlRequestDisabledState = (selection & 1u) != 0u;
-  visionControlBus = bus;
-  portEXIT_CRITICAL(&r79LabMux);
-}
-
-static bool visionControlApplySettings(bool disabled, uint8_t bus) {
-  if (bus > 1u || !visionControlSupported()) return false;
-  if (activeVehicleProfile == VEHICLE_MODEL_YL) bus = VISION_CONTROL_CHASSIS_PURE;
-  if (!visionControlBusSupported(bus) || !canTxBarrierMutex) return false;
-  Preferences p;
-  if (!p.begin("labv3fd", false)) return false;
-  const uint16_t selection = (uint16_t)(disabled ? 1u : 0u) | ((uint16_t)bus << 8);
-  const bool saved = P4_CAN_DIAG_NVS_WRITE(1, p.putUShort("selection", selection)) == sizeof(uint16_t);
-  p.end();
-  if (!saved) return false;
-  if (xSemaphoreTake(canTxBarrierMutex, portMAX_DELAY) != pdTRUE) return false;
-  if (saved) {
-    portENTER_CRITICAL(&r79LabMux);
-    visionControlRequestDisabledState = disabled; visionControlBus = bus;
-    ++visionControlGeneration;
-    portEXIT_CRITICAL(&r79LabMux);
-    mux1CancelPendingLocked();
-  }
-  xSemaphoreGive(canTxBarrierMutex);
-  return saved;
-}
-
-static bool visionControlApplySelection(bool disabled) {
-  return visionControlApplySettings(disabled, visionControlBusSnapshot());
-}
-
-static bool visionControlApplyBus(uint8_t bus) {
-  return visionControlApplySettings(visionControlRequestDisabled(), bus);
-}
-
-static String getVisionControlStatsJson() {
-  const uint32_t now = (uint32_t)millis();
-  uint32_t epoch = 0u; uint8_t freshMask = 0u;
-  bool readyB = false, readyA = false, held = true;
-  if (canTxBarrierMutex && xSemaphoreTake(canTxBarrierMutex, 0) == pdTRUE) {
-    epoch = canTxBarrierState.epoch; freshMask = canTxBarrierState.freshMask;
-    readyB = twaiReady; readyA = nativeAReady; held = canTxAdministrativeHold;
-    xSemaphoreGive(canTxBarrierMutex);
-  }
-  VisionControlStockPure stock = {}; bool disabled; uint8_t bus; uint32_t txOk, txFail;
-  portENTER_CRITICAL(&r79LabMux);
-  disabled = visionControlRequestDisabledState; bus = visionControlBus;
-  if (bus <= 1u) stock = visionControlStock[bus];
-  txOk = visionControlTxOk; txFail = visionControlTxFail;
-  portEXIT_CRITICAL(&r79LabMux);
-  bool apValid; uint8_t apState; uint32_t apMs;
-  portENTER_CRITICAL(&stateMux);
-  apValid = dasAutopilotStateValid; apState = dasAutopilotState4; apMs = lastDASStatusMillis;
-  portEXIT_CRITICAL(&stateMux);
-  const bool supported = visionControlSupported(), busSupported = visionControlBusSupported(bus);
-  const bool valid = stock.valid && stock.epoch == epoch && stock.profile == activeVehicleProfile &&
-      stock.topology == activeVehicleTopology;
-  const uint32_t age = valid ? (uint32_t)(now - stock.lastMs) : UINT32_MAX;
-  const bool fresh = valid && age <= VISION_CONTROL_FRESH_MS_PURE;
-  const bool apFresh = apValid && (uint32_t)(now - apMs) <= VISION_CONTROL_FRESH_MS_PURE;
-  const bool apActive = apValid && apState >= 3u && apState <= 6u;
-  const uint8_t mask = bus == 0u ? CAN_TX_FRESH_VH : CAN_TX_FRESH_PARTY;
-  const bool transport = epoch != 0u && !held && (bus == 0u ? readyB : readyA) &&
-      (freshMask & mask) == mask;
-  const bool gate = visionControlGatePure(disabled, true, busSupported,
-      transport, apValid, apState, now, apMs, valid, stock.lastMs);
-  const int32_t raw = valid ? (int32_t)((stock.raw[6] >> 1) & 1u) : -1;
-  const char *state = !supported || !busSupported ? "UNSUPPORTED" : !disabled ? "OFF" :
-      !fresh || !transport ? "WAIT_STOCK" : !apFresh || !apActive ? "WAIT_AP" : raw == 0 ? "STOCK_ZERO" : "READY";
-  String json; JsonWriterArduino jw(json);
-  jw.boolean("requestDisabled", disabled); jw.u32("bus", bus);
-  jw.boolean("supported", supported); jw.boolean("busSupported", busSupported);
-  jw.boolean("bodySupported", visionControlBusSupported(1u)); jw.boolean("labEnabled", true);
-  jw.boolean("busSelectorVisible", activeVehicleProfile != VEHICLE_MODEL_YL);
-  jw.boolean("apActive", apActive); jw.boolean("apFresh", apFresh);
-  jw.boolean("stockValid", valid); jw.i32("stockBit", raw);
-  jw.u32("rxAgeMs", age); jw.u32("rxCount", stock.rx); jw.boolean("gateOpen", gate);
-  jw.u32("txOk", txOk); jw.u32("txFail", txFail); jw.string("state", state);
-  jw.finish(); return json;
-}
-
 // Retired options cannot affect runtime, even if cleanup cannot open NVS.
 // Remove only their two keys; preserve other lab3f8 data and all namespaces.
 static void retiredLabSpeedSettingsCleanup() {
@@ -3890,10 +3708,9 @@ static bool injectUlcSnooze3fdMux1(const twai_message_t &src) {
         r79DmsWorkPendingSnapshot()) return false;
     twai_message_t out = src;
     out.flags = 0;
-    // The common final composer owns bit36, DMS and vision together. R79-owned
+    // The common final composer applies the ULC and DMS changes. R79-owned
     // stock never reaches this standalone ordinary path.
-    (void)mux1DisplayTransmit(&out, canTxEpochSnapshot(), CAN_TX_FRESH_BOTH,
-        false, now, false, true);
+    (void)mux1DisplayTransmit(&out, canTxEpochSnapshot(), CAN_TX_FRESH_BOTH, false);
     return true; // Own the stock even when admission fails; retain ULC pending.
 }
 
@@ -3909,189 +3726,80 @@ static bool injectUlcSnooze3fdMux1(const twai_message_t &src) {
 // session monitor and the v3.6 R79 default-on/manual-suspend policy.
 static bool r79FastReactiveGateOpen(uint8_t *diagnosticReason = nullptr);
 
-// Reference live AP permission expiry without extending the separate quiet
-// deadline. Fresh allowed observations renew permission; revocation changes generation.
-static void r79PriorityLimitDeadline(p4_twai_priority_guard_t &priority) {
-  portENTER_CRITICAL(&stateMux);
-  r79NativeApPermissionPublishLocked((uint32_t)millis());
-  if (r79ApGateConfig.enabled)
-    priority.permission_deadline_ms = &r79NativeApDeadlineMs;
-  portEXIT_CRITICAL(&stateMux);
-}
-
-static esp_err_t r79ApGateTransmitOnce(
-    const twai_message_t *msg, uint16_t /*waitMs*/, uint32_t expectedGeneration) {
+// R79 Mode 1 transport restored from v3.29.3: ordinary FIFO admission,
+// authorization checked before enqueue, legacy timeout purge and bounded retries.
+static esp_err_t r79ApGateTransmitGuarded(
+    const twai_message_t *msg, uint16_t waitMs, uint32_t expectedGeneration) {
   if (!msg) return ESP_ERR_INVALID_ARG;
-  uint8_t diagnosticReason = p4_r79_timing::NONE;
-  if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) {
-    // A missing transport lock is invalid; contention is temporary admission
-    // backpressure and must retain the same bounded recovery as a busy slot.
-    const esp_err_t error = canTxBarrierMutex ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE;
-    p4R79TimingGateRejected(p4CanBusB(), msg, 0u, error, p4_r79_timing::BARRIER_BUSY, p4CanReadinessMask());
-    return error;
-  }
+  if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE)
+    return ESP_ERR_INVALID_STATE;
   esp_err_t err = ESP_ERR_INVALID_STATE;
-  bool timingDriverCalled = false;
-  if (p4_r79_timing::check(r79ApGateGenerationSnapshot() == expectedGeneration, p4_r79_timing::GENERATION_CHANGED, diagnosticReason) &&
-      r79FastReactiveGateOpen(&diagnosticReason) && p4_r79_timing::check(r79ApGateGenerationSnapshot() == expectedGeneration, p4_r79_timing::GENERATION_CHANGED, diagnosticReason))
+  if (r79ApGateGenerationSnapshot() == expectedGeneration &&
+      r79FastReactiveGateOpen() && r79ApGateGenerationSnapshot() == expectedGeneration)
     {
       twai_message_t finalOut = *msg;
-      r79DmsApplyFinal(finalOut.data);
+      if (!p4CanParkTxBlocked()) r79DmsApplyFinal(finalOut.data);
 
-      const bool visionChanged = visionControlApplyFinal(finalOut.data, VISION_CONTROL_CHASSIS_PURE);
-      if (r79FastReactiveGateOpen(&diagnosticReason) && p4_r79_timing::check(r79ApGateGenerationSnapshot() == expectedGeneration, p4_r79_timing::GENERATION_CHANGED, diagnosticReason))
+      if (r79FastReactiveGateOpen() && r79ApGateGenerationSnapshot() == expectedGeneration)
         {
-          timingDriverCalled = true;
-          p4_twai_priority_guard_t priority = {
-              &r79ApGateGeneration, expectedGeneration, nullptr, 0u,
-              &canTxAdministrativeHold, false, 0u, P4_TWAI_TX_SOURCE_R79_IMMEDIATE};
-          r79PriorityLimitDeadline(priority);
           uint32_t ulcRequestExpire = 0u;
-          const bool ulcApplied = ulcSnoozeApplyFinal(finalOut.data, ulcRequestExpire);
-          priority.preserve_pending = ulcApplied;
-          err = p4CanSendR79B(&finalOut, priority);
+          const bool ulcApplied = !p4CanParkTxBlocked() && ulcSnoozeApplyFinal(finalOut.data, ulcRequestExpire);
+          err = p4CanSendB(&finalOut, pdMS_TO_TICKS(waitMs));
           ulcSnoozeRecordFinal(ulcApplied, ulcRequestExpire, err);
         }
-      visionControlRecordTx(visionChanged, VISION_CONTROL_CHASSIS_PURE, err == ESP_OK);
 
       canBTraceRecordTx(&finalOut, err);
     }
   xSemaphoreGive(canTxBarrierMutex);
-  if (!timingDriverCalled)
-    p4R79TimingGateRejected(p4CanBusB(), msg, 0u, err, diagnosticReason, p4CanReadinessMask());
   return err;
-}
-
-// Keep the selected admission budget, but never wait while owning the shared
-// TX barrier. Each attempt recomposes and rechecks authorization.
-static esp_err_t r79ApGateTransmitGuarded(const twai_message_t *msg, uint16_t waitMs, uint32_t expectedGeneration) {
-  const uint32_t startedMs = (uint32_t)millis();
-  esp_err_t err = ESP_ERR_TIMEOUT;
-  bool attempted = false;
-  for (;;) {
-    // A final zero-wait attempt at the budget boundary is permitted, but an
-    // overslept tick must not extend it. Retain one authorized fallback for
-    // the original input, then yield to any newly queued MUX1.
-    if (attempted && ((uint32_t)((uint32_t)millis() - startedMs) > waitMs ||
-                      !p4CanR79InputCurrent())) return err;
-    err = r79ApGateTransmitOnce(msg, 0u, expectedGeneration);
-    attempted = true;
-    if (err != ESP_ERR_TIMEOUT || waitMs == 0u ||
-        (uint32_t)((uint32_t)millis() - startedMs) >= waitMs) return err;
-    if (!p4CanR79InputCurrent()) return err;
-    vTaskDelay(1);
-  }
 }
 
 static esp_err_t r79LabDirectTwaiTransmit(
     const twai_message_t *msg, uint16_t waitMs, uint32_t apGeneration) {
   if (!msg) return ESP_ERR_INVALID_ARG;
-  uint8_t diagnosticReason = p4_r79_timing::NONE;
-  if (!p4_r79_timing::check(!canTxAdministrativeHold, p4_r79_timing::ADMIN_HOLD, diagnosticReason) ||
-      !p4_r79_timing::check(twaiReady, p4_r79_timing::TRANSPORT_NOT_READY, diagnosticReason)) {
+  if (canTxAdministrativeHold || !twaiReady) {
     canBTraceRecordTx(msg, ESP_ERR_INVALID_STATE);
-    p4R79TimingGateRejected(p4CanBusB(), msg, pdMS_TO_TICKS(waitMs), ESP_ERR_INVALID_STATE, diagnosticReason, p4CanReadinessMask());
     return ESP_ERR_INVALID_STATE;
   }
   const esp_err_t err = r79ApGateTransmitGuarded(msg, waitMs, apGeneration);
   return err;
 }
 
-static esp_err_t r79LabDirectTwaiTransmitOnce(
-    const twai_message_t *msg, uint16_t /*waitMs*/,
+static esp_err_t r79LabDirectTwaiTransmitGuarded(
+    const twai_message_t *msg, uint16_t waitMs,
     const volatile uint32_t *generation, uint32_t expectedGeneration,
-    uint32_t apGeneration, const uint32_t *hardDeadline = nullptr,
-    bool requireRetryEligibility = false,
-    const uint32_t *retryAuthorityGeneration = nullptr) {
+    uint32_t apGeneration) {
   if (!msg || !generation) return ESP_ERR_INVALID_ARG;
-  uint8_t diagnosticReason = p4_r79_timing::NONE;
   if (canTxAdministrativeHold) {
-    diagnosticReason = p4_r79_timing::ADMIN_HOLD;
     canBTraceRecordTx(msg, ESP_ERR_INVALID_STATE);
-    p4R79TimingGateRejected(p4CanBusB(), msg, 0u, ESP_ERR_INVALID_STATE, diagnosticReason, p4CanReadinessMask());
     return ESP_ERR_INVALID_STATE;
   }
   if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) {
-    // A missing transport lock is invalid; contention is temporary admission
-    // backpressure and must retain the same bounded recovery as a busy slot.
-    const esp_err_t error = canTxBarrierMutex ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE;
-    canBTraceRecordTx(msg, error);
-    p4R79TimingGateRejected(p4CanBusB(), msg, 0u, error, p4_r79_timing::BARRIER_BUSY, p4CanReadinessMask());
-    return error;
+    canBTraceRecordTx(msg, ESP_ERR_INVALID_STATE);
+    return ESP_ERR_INVALID_STATE;
   }
   esp_err_t err = ESP_ERR_INVALID_STATE;
-  bool timingDriverCalled = false;
-  if (p4_r79_timing::check(!requireRetryEligibility || r79RetryEligible((uint32_t)millis()),
-          p4_r79_timing::POLICY_GATE, diagnosticReason) &&
-      p4_r79_timing::check(!canTxAdministrativeHold, p4_r79_timing::ADMIN_HOLD, diagnosticReason) && p4_r79_timing::check(twaiReady, p4_r79_timing::TRANSPORT_NOT_READY, diagnosticReason) &&
-      p4_r79_timing::check(canTxCancellationGenerationSnapshot(generation) == expectedGeneration, p4_r79_timing::CANCELLED, diagnosticReason) &&
-      p4_r79_timing::check(r79ApGateGenerationSnapshot() == apGeneration, p4_r79_timing::GENERATION_CHANGED, diagnosticReason) &&
-      r79FastReactiveGateOpen(&diagnosticReason) && p4_r79_timing::check(r79ApGateGenerationSnapshot() == apGeneration, p4_r79_timing::GENERATION_CHANGED, diagnosticReason))
+  if (!canTxAdministrativeHold && twaiReady &&
+      canTxCancellationGenerationSnapshot(generation) == expectedGeneration &&
+      r79ApGateGenerationSnapshot() == apGeneration &&
+      r79FastReactiveGateOpen() && r79ApGateGenerationSnapshot() == apGeneration)
     {
       twai_message_t finalOut = *msg;
-      r79DmsApplyFinal(finalOut.data);
+      if (!p4CanParkTxBlocked()) r79DmsApplyFinal(finalOut.data);
 
-      const bool visionChanged = visionControlApplyFinal(finalOut.data, VISION_CONTROL_CHASSIS_PURE);
-      if (p4_r79_timing::check(!requireRetryEligibility || r79RetryEligible((uint32_t)millis()),
-              p4_r79_timing::POLICY_GATE, diagnosticReason) &&
-          r79FastReactiveGateOpen(&diagnosticReason) && p4_r79_timing::check(r79ApGateGenerationSnapshot() == apGeneration, p4_r79_timing::GENERATION_CHANGED, diagnosticReason) &&
-          p4_r79_timing::check(canTxCancellationGenerationSnapshot(generation) == expectedGeneration, p4_r79_timing::CANCELLED, diagnosticReason) &&
-          p4_r79_timing::check(!hardDeadline || !r79FixedDeadlineExpiredPure(
-              (uint32_t)millis(), *hardDeadline), p4_r79_timing::POLICY_GATE, diagnosticReason))
+      if (r79FastReactiveGateOpen() && r79ApGateGenerationSnapshot() == apGeneration &&
+          canTxCancellationGenerationSnapshot(generation) == expectedGeneration)
         {
-          p4_twai_priority_guard_t priority = {
-              &r79ApGateGeneration, apGeneration, generation, expectedGeneration,
-              &canTxAdministrativeHold, hardDeadline != nullptr,
-              hardDeadline ? *hardDeadline : 0u,
-              (uint8_t)(generation == &r79Mode1PostMux2Generation
-                  ? P4_TWAI_TX_SOURCE_R79_PERIODIC : P4_TWAI_TX_SOURCE_R79_IMMEDIATE)};
-          r79PriorityLimitDeadline(priority);
-          if (p4_r79_timing::check(!requireRetryEligibility ||
-                  r79RetryGuardCapture(priority, (uint32_t)millis(), retryAuthorityGeneration),
-                  p4_r79_timing::POLICY_GATE, diagnosticReason)) {
-            uint32_t ulcRequestExpire = 0u;
-            const bool ulcApplied = ulcSnoozeApplyFinal(finalOut.data, ulcRequestExpire);
-            priority.preserve_pending = ulcApplied;
-            timingDriverCalled = true;
-            err = p4CanSendR79B(&finalOut, priority);
-            ulcSnoozeRecordFinal(ulcApplied, ulcRequestExpire, err);
-          }
+          uint32_t ulcRequestExpire = 0u;
+          const bool ulcApplied = !p4CanParkTxBlocked() && ulcSnoozeApplyFinal(finalOut.data, ulcRequestExpire);
+          err = p4CanSendB(&finalOut, pdMS_TO_TICKS(waitMs));
+          ulcSnoozeRecordFinal(ulcApplied, ulcRequestExpire, err);
         }
-      visionControlRecordTx(visionChanged, VISION_CONTROL_CHASSIS_PURE, err == ESP_OK);
 
       canBTraceRecordTx(&finalOut, err);
     }
   xSemaphoreGive(canTxBarrierMutex);
-  if (!timingDriverCalled)
-    p4R79TimingGateRejected(p4CanBusB(), msg, 0u, err, diagnosticReason, p4CanReadinessMask());
   return err;
-}
-
-// Keep the selected admission budget, but never wait while owning the shared
-// TX barrier. Each attempt recomposes and rechecks authorization.
-static esp_err_t r79LabDirectTwaiTransmitGuarded(const twai_message_t *msg, uint16_t waitMs,
-    const volatile uint32_t *generation, uint32_t expectedGeneration,
-    uint32_t apGeneration, const uint32_t *hardDeadline = nullptr,
-    bool requireRetryEligibility = false,
-    const uint32_t *retryAuthorityGeneration = nullptr) {
-  const uint32_t startedMs = (uint32_t)millis();
-  esp_err_t err = ESP_ERR_TIMEOUT;
-  bool attempted = false;
-  const bool immediateRetry = requireRetryEligibility &&
-      generation == &r79ApGateGeneration;
-  for (;;) {
-    if (attempted && (uint32_t)((uint32_t)millis() - startedMs) > waitMs)
-      return err;
-    // Let the single RX owner compose a newer queued MUX1 instead of spending
-    // the old recovery budget ahead of it, including arrivals during a wait.
-    if (immediateRetry && !p4CanR79InputCurrent()) return ESP_ERR_TIMEOUT;
-    err = r79LabDirectTwaiTransmitOnce(msg, 0u, generation, expectedGeneration, apGeneration, hardDeadline, requireRetryEligibility, retryAuthorityGeneration);
-    attempted = true;
-    if (err != ESP_ERR_TIMEOUT || waitMs == 0u ||
-        (uint32_t)((uint32_t)millis() - startedMs) >= waitMs) return err;
-    if (immediateRetry && !p4CanR79InputCurrent()) return ESP_ERR_TIMEOUT;
-    vTaskDelay(1);
-  }
 }
 
 static bool r79Mode1PostMux2GenerationCurrent(uint32_t expectedGeneration) {
@@ -4099,68 +3807,60 @@ static bool r79Mode1PostMux2GenerationCurrent(uint32_t expectedGeneration) {
       &r79Mode1PostMux2Generation) == expectedGeneration;
 }
 
-static void r79RetryCancel(bool periodicOnly = false) {
+// Immediate timeout recovery shares the authorization barrier with enqueue.
+// A configuration cancellation cannot clear unrelated queued traffic.
+static bool r79ImmediateClearTransmitQueueGuarded(uint32_t expectedApGeneration) {
+  if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE)
+    return false;
+  const bool allowed = !canTxAdministrativeHold && twaiReady &&
+      r79ApGateGenerationSnapshot() == expectedApGeneration &&
+      r79FastReactiveGateOpen() && r79ApGateGenerationSnapshot() == expectedApGeneration;
+  const bool cleared = allowed && twai_clear_transmit_queue_v2(p4CanHandleB()) == ESP_OK;
+  xSemaphoreGive(canTxBarrierMutex);
+  return cleared;
+}
+
+static bool r79Mode1PostMux2ClearTransmitQueueGuarded(
+    uint32_t expectedGeneration) {
+  if (canTxAdministrativeHold || !canTxBarrierMutex ||
+      xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) return false;
+  const bool allowed = !canTxAdministrativeHold && twaiReady &&
+      r79FastReactiveGateOpen() &&
+      r79Mode1PostMux2GenerationCurrent(expectedGeneration);
+  const bool cleared = allowed && twai_clear_transmit_queue_v2(p4CanHandleB()) == ESP_OK;
+  xSemaphoreGive(canTxBarrierMutex);
+  return cleared;
+}
+
+static void r79RetryCancel() {
   portENTER_CRITICAL(&r79LabMux);
-  // Periodic admission owns a shorter MUX-bounded native request. Acceptance
-  // must not consume an independent immediate recovery that can outlive it.
-  if (periodicOnly && r79RetryPending &&
-      r79RetryOriginKind == R79LAB_TX_IMMEDIATE) {
-    portEXIT_CRITICAL(&r79LabMux);
-    return;
-  }
   r79RetryPending = false;
   r79RetryIndex = 0;
   r79RetryOriginKind = R79LAB_TX_NONE;
   r79RetryDueMs = 0;
   r79RetryGeneration = 0u;
-  r79RetryApOnly = false;
-  r79RetryApGeneration = 0u;
   portEXIT_CRITICAL(&r79LabMux);
 }
 
 static void r79RetrySchedule(
     uint8_t originKind, uint32_t now, uint32_t expectedGeneration = 0u) {
   const uint16_t delayMs = r79RetryDelayMsPure(0);
-  if (!delayMs || !r79FastReactiveGateOpen() ||
-      !r79RetryEligible((uint32_t)millis())) return;
-  p4_twai_priority_guard_t authority = {};
-  if (!r79RetryGuardCapture(authority, (uint32_t)millis())) return;
-  // A reservation is not TX authorization. Never require the contended TX
-  // barrier here; actual admission rechecks permission/generation/deadline.
-  // No stateMux acquisition while owning r79LabMux.
+  if (!delayMs) return;
+  if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) return;
+  const bool current = r79FastReactiveGateOpen() &&
+      (originKind == R79LAB_TX_IMMEDIATE
+          ? r79ApGateGenerationSnapshot() == expectedGeneration
+          : r79Mode1PostMux2GenerationCurrent(expectedGeneration));
+  if (!current) { xSemaphoreGive(canTxBarrierMutex); return; }
   portENTER_CRITICAL(&r79LabMux);
-  const bool current = originKind == R79LAB_TX_IMMEDIATE
-      ? r79ApGateGenerationSnapshot() == expectedGeneration
-      : r79Mode1PostMux2GenerationCurrent(expectedGeneration);
-  if (!current) { portEXIT_CRITICAL(&r79LabMux); return; }
-  const bool existingCurrent = r79RetryPending &&
-      (!r79RetryApOnly || r79RetryApGeneration == __atomic_load_n(
-          &r79NativeRetryGeneration, __ATOMIC_ACQUIRE)) &&
-      (r79RetryOriginKind == R79LAB_TX_IMMEDIATE
-          ? r79ApGateGenerationSnapshot() == r79RetryGeneration
-          : r79Mode1PostMux2GenerationCurrent(r79RetryGeneration));
-  if (existingCurrent &&
-      (r79RetryOriginKind == originKind || r79RetryOriginKind == R79LAB_TX_IMMEDIATE)) {
-    // New failures cannot restart an existing budget or postpone its due time.
-    // Periodic work must never replace immediate recovery.
-    portEXIT_CRITICAL(&r79LabMux);
-    return;
-  }
-  const uint32_t nextDue = now + delayMs;
-  if (!existingCurrent) {
-    r79RetryIndex = 0;
-    r79RetryDueMs = nextDue;
-  } else if ((int32_t)(nextDue - r79RetryDueMs) < 0) {
-    // Promote periodic recovery to immediate without losing its earlier slot.
-    r79RetryDueMs = nextDue;
-  }
   r79RetryPending = true;
+  r79RetryIndex = 0;
   r79RetryOriginKind = originKind;
+  r79RetryDueMs = now + delayMs;
   r79RetryGeneration = expectedGeneration;
-  r79RetryApOnly = authority.retry_generation != nullptr;
-  r79RetryApGeneration = authority.expected_retry_generation;
   r79RetryScheduled++;
   portEXIT_CRITICAL(&r79LabMux);
+  xSemaphoreGive(canTxBarrierMutex);
 }
 
 // Minimal authorization gate for the d2 receive-synchronized fast path. This
@@ -4168,6 +3868,7 @@ static void r79RetrySchedule(
 // gear or DAS does not suppress R79. Only the already-established manual D/R
 // latch blocks TX, while AP or confirmed Summon wins exactly as before.
 static bool r79FastReactiveGateOpen(uint8_t *diagnosticReason) {
+  if(hcEchoOwns(p4CanBusB())){if(diagnosticReason)*diagnosticReason=p4_r79_timing::ADMIN_HOLD;return false;}
   uint8_t reason = p4_r79_timing::NONE;
   if (canTxAdministrativeHold) {
     if (diagnosticReason) *diagnosticReason = p4_r79_timing::ADMIN_HOLD;
@@ -4191,7 +3892,9 @@ static bool r79FastReactiveGateOpen(uint8_t *diagnosticReason) {
   const R79ApGateDecisionPure apDecision = r79ApGateDecisionLocked((uint32_t)millis());
   portEXIT_CRITICAL(&stateMux);
   const R79TxDecisionPure decision = r79TxDecisionPure(apActive, summonConfirmed, manual, allowManualDriving);
-  if (postApOffHold)
+  if (apDecision.reason == R79_AP_GATE_DISABLED_PURE)
+    reason = p4_r79_timing::POLICY_GATE;
+  else if (postApOffHold)
     reason = p4_r79_timing::POLICY_GATE;
   else if (!decision.txEnabled)
     reason = manual.gearRaw == TESLA_GEAR_R ? p4_r79_timing::MANUAL_R : p4_r79_timing::MANUAL_D;
@@ -4211,8 +3914,8 @@ static void r79FastReactiveRecordTxState(esp_err_t err, uint32_t now) {
 
 // Receive-synchronized R79 echo. Called as the first special-case operation
 // after TWAI dequeues a standard 0x3FD mux1 frame. The production path has one
-// fixed bounded 2 ms admission budget with an explicit native R79 priority slot;
-// payload authorization and bounded retries remain, without shared FIFO flushes.
+// fixed bounded 2 ms queue-admission wait; payload authorization, emergency
+// flush and bounded retry semantics remain unchanged.
 static bool r79CopyLatestStock(uint8_t out[8]) {
   bool valid;
   portENTER_CRITICAL(&r79LabMux);
@@ -4226,8 +3929,7 @@ static bool r79LabTransmitOnce(const uint8_t *stock, uint32_t now,
                                uint8_t txKind, esp_err_t *errOut,
                                uint16_t waitMs,
                                const volatile uint32_t *generation,
-                               uint32_t expectedGeneration, const uint32_t *hardDeadline,
-                               const uint32_t *retryAuthorityGeneration) {
+                               uint32_t expectedGeneration) {
   const uint32_t apGeneration = r79ApGateGenerationSnapshot();
   if (errOut) *errOut = ESP_ERR_INVALID_ARG;
   if (!stock) return false;
@@ -4252,8 +3954,7 @@ static bool r79LabTransmitOnce(const uint8_t *stock, uint32_t now,
 
   const esp_err_t err = generation
       ? r79LabDirectTwaiTransmitGuarded(
-          &out, waitMs, generation, expectedGeneration, apGeneration, hardDeadline,
-          txKind == R79LAB_TX_RETRY, retryAuthorityGeneration)
+          &out, waitMs, generation, expectedGeneration, apGeneration)
       : r79LabDirectTwaiTransmit(&out, waitMs, apGeneration);
   if (errOut) *errOut = err;
   r79LabRecordTxResult(err == ESP_OK, out, txKind);
@@ -4264,8 +3965,11 @@ static bool r79LabTransmitOnce(const uint8_t *stock, uint32_t now,
   return err == ESP_OK;
 }
 
-// Production request path preserves the shared TX queue. Congestion uses
-// the bounded +5/+15/+30 ms recovery in fresh PARK, READY/ACTIVE or authorized AP.
+// Production request path: one normal R79 attempt. In READY/ACTIVE only, an
+// enqueue timeout may destructively clear the pending TWAI TX queue and retry
+// the newest R79 template once immediately. If it still fails, schedule the
+// bounded +5/+15/+30 ms recovery sequence. Queue flush is never used in NORMAL
+// or PARK_STANDBY.
 static bool r79LabTransmitShadow(const uint8_t *stock, uint8_t txKind,
                                  uint32_t hardDeadlineMs,
                                  uint32_t expectedGeneration) {
@@ -4277,15 +3981,51 @@ static bool r79LabTransmitShadow(const uint8_t *stock, uint8_t txKind,
   esp_err_t err = ESP_ERR_INVALID_ARG;
   if (r79LabTransmitOnce(
           stock, now, txKind, &err, waitMs,
-          &r79Mode1PostMux2Generation, expectedGeneration, &hardDeadlineMs, nullptr)) {
-    r79RetryCancel(true);
+          &r79Mode1PostMux2Generation, expectedGeneration)) {
+    r79RetryCancel();
     return true;
   }
 
-  if (!r79RetryEligible(now)) return false;
+  uint8_t priority = summonPriorityStateSnapshot(now);
+  if (!summonPriorityAllowsR79QueueClearPure(priority)) return false;
 
-  const uint32_t retryNow = (uint32_t)millis();
-  if (r79RetryEligible(retryNow) &&
+  uint32_t retryNow = (uint32_t)millis();
+  if (err == ESP_ERR_TIMEOUT &&
+      !r79FixedDeadlineExpiredPure(retryNow, hardDeadlineMs) &&
+      r79Mode1PostMux2GenerationCurrent(expectedGeneration) &&
+      !canTxAdministrativeHold && twaiReady) {
+    portENTER_CRITICAL(&r79LabMux);
+    r79EmergencyQueueFlushCount++;
+    portEXIT_CRITICAL(&r79LabMux);
+
+    if (r79Mode1PostMux2ClearTransmitQueueGuarded(expectedGeneration)) {
+      uint8_t latest[8] = {};
+      if (!r79CopyLatestStock(latest)) memcpy(latest, stock, 8);
+      esp_err_t flushRetryErr = ESP_ERR_INVALID_ARG;
+      retryNow = (uint32_t)millis();
+      const bool flushRetryOk =
+          !r79FixedDeadlineExpiredPure(retryNow, hardDeadlineMs) &&
+          r79Mode1PostMux2GenerationCurrent(expectedGeneration) &&
+          r79LabTransmitOnce(
+              latest, retryNow, R79LAB_TX_RETRY, &flushRetryErr,
+              r79FixedDeadlineWaitBudgetPure(
+                  retryNow, hardDeadlineMs, R79_FIXED_FAST_WAIT_MS_PURE),
+              &r79Mode1PostMux2Generation, expectedGeneration);
+      portENTER_CRITICAL(&r79LabMux);
+      if (flushRetryOk) r79FlushTriggeredRetryOk++;
+      else r79FlushTriggeredRetryFail++;
+      portEXIT_CRITICAL(&r79LabMux);
+      if (flushRetryOk) {
+        r79RetryCancel();
+        return true;
+      }
+      err = flushRetryErr;
+    }
+  }
+
+  retryNow = (uint32_t)millis();
+  priority = summonPriorityStateSnapshot(retryNow);
+  if (summonPriorityAllowsR79QueueClearPure(priority) &&
       r79Mode1PostMux2GenerationCurrent(expectedGeneration) &&
       r79RuntimeStatusSnapshot(retryNow).state == R79_TX_STATE_ACTIVE &&
       r79FixedDeadlineWaitBudgetPure(
@@ -4298,8 +4038,7 @@ static bool r79LabTransmitShadow(const uint8_t *stock, uint8_t txKind,
 
 static void r79LabRetryTick() {
   const uint32_t now = (uint32_t)millis();
-  bool pending, apOnly;
-  uint32_t apAuthority;
+  bool pending;
   uint8_t retryIndex, originKind;
   uint32_t dueMs, retryGeneration, hardDeadlineMs = 0u;
   portENTER_CRITICAL(&r79LabMux);
@@ -4308,28 +4047,19 @@ static void r79LabRetryTick() {
   originKind = r79RetryOriginKind;
   dueMs = r79RetryDueMs;
   retryGeneration = r79RetryGeneration;
-  apOnly = r79RetryApOnly;
-  apAuthority = r79RetryApGeneration;
   portEXIT_CRITICAL(&r79LabMux);
   if (!pending || (int32_t)(now - dueMs) < 0) return;
-  if (apOnly && apAuthority != __atomic_load_n(
-          &r79NativeRetryGeneration, __ATOMIC_ACQUIRE)) {
-    r79RetryCancel(); return;
-  }
   if (originKind == R79LAB_TX_IMMEDIATE && r79ApGateGenerationSnapshot() != retryGeneration) {
     r79RetryCancel(); return;
   }
 
+  const uint8_t priority = summonPriorityStateSnapshot(now);
   const R79RuntimeStatus runtime = r79RuntimeStatusSnapshot(now);
-  if (!r79RetryEligible(now) ||
+  if (!summonPriorityAllowsR79QueueClearPure(priority) ||
       runtime.state != R79_TX_STATE_ACTIVE) {
     r79RetryCancel();
     return;
   }
-
-  // A deferred recovery remains due with the same retry index. Unrelated
-  // queued traffic does not defer it; only a newer successfully queued MUX1.
-  if (originKind == R79LAB_TX_IMMEDIATE && !p4CanR79InputCurrent()) return;
 
   if (originKind == R79LAB_TX_PERIODIC) {
     if (!r79Mode1PostMux2GenerationCurrent(retryGeneration)) {
@@ -4347,8 +4077,6 @@ static void r79LabRetryTick() {
       r79RetryOriginKind = R79LAB_TX_NONE;
       r79RetryDueMs = 0;
       r79RetryGeneration = 0u;
-      r79RetryApOnly = false;
-      r79RetryApGeneration = 0u;
     }
     portEXIT_CRITICAL(&r79LabMux);
     if (!safe) return;
@@ -4372,8 +4100,6 @@ static void r79LabRetryTick() {
       r79RetryOriginKind = R79LAB_TX_NONE;
       r79RetryDueMs = 0;
       r79RetryGeneration = 0u;
-      r79RetryApOnly = false;
-      r79RetryApGeneration = 0u;
       portEXIT_CRITICAL(&r79LabMux);
       return;
     }
@@ -4386,9 +4112,7 @@ static void r79LabRetryTick() {
   const bool ok = r79LabTransmitOnce(
       stock, attemptNow, R79LAB_TX_RETRY, &err, waitMs,
       originKind == R79LAB_TX_PERIODIC ? &r79Mode1PostMux2Generation : &r79ApGateGeneration,
-      retryGeneration,
-      originKind == R79LAB_TX_PERIODIC ? &hardDeadlineMs : nullptr,
-      apOnly ? &apAuthority : nullptr);
+      retryGeneration);
 
   if (ok) {
     portENTER_CRITICAL(&r79LabMux);
@@ -4398,73 +4122,54 @@ static void r79LabRetryTick() {
     return;
   }
 
-  // A newer input may have arrived while admission was contended. Preserve
-  // the reservation rather than charging that yield as a failed recovery.
-  if (originKind == R79LAB_TX_IMMEDIATE && err == ESP_ERR_TIMEOUT &&
-      !p4CanR79InputCurrent()) return;
-
   const uint8_t nextIndex = (uint8_t)(retryIndex + 1U);
   const uint16_t nextDelayMs = r79RetryDelayMsPure(nextIndex);
   const uint32_t retryNow = (uint32_t)millis();
   const bool deadlineAllowsRetry = originKind != R79LAB_TX_PERIODIC ||
       r79FixedDeadlineWaitBudgetPure(
           retryNow, hardDeadlineMs, nextDelayMs) == nextDelayMs;
-  const bool gateOpen = r79FastReactiveGateOpen();
-  portENTER_CRITICAL(&r79LabMux);
-  // The single CAN-B owner services reservations; settings/cycle cancellation
-  // may clear them concurrently. Never resurrect cancelled or replaced work.
-  if (!r79RetryPending || r79RetryOriginKind != originKind ||
-      r79RetryGeneration != retryGeneration || r79RetryIndex != retryIndex ||
-      r79RetryDueMs != dueMs || r79RetryApOnly != apOnly ||
-      r79RetryApGeneration != apAuthority) {
-    portEXIT_CRITICAL(&r79LabMux); return;
-  }
-  const bool generationCurrent = gateOpen &&
-      (!apOnly || apAuthority == __atomic_load_n(
-          &r79NativeRetryGeneration, __ATOMIC_ACQUIRE)) &&
+  if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) return;
+  const bool generationCurrent = r79FastReactiveGateOpen() &&
       (originKind == R79LAB_TX_PERIODIC
           ? r79Mode1PostMux2GenerationCurrent(retryGeneration)
           : r79ApGateGenerationSnapshot() == retryGeneration);
+  if (!generationCurrent) { xSemaphoreGive(canTxBarrierMutex); return; }
+  portENTER_CRITICAL(&r79LabMux);
+  if (!r79RetryPending || r79RetryGeneration != retryGeneration) {
+    portEXIT_CRITICAL(&r79LabMux); xSemaphoreGive(canTxBarrierMutex); return;
+  }
   r79RetryTxFail++;
-  if (nextIndex >= 3U || !deadlineAllowsRetry || !generationCurrent || err == ESP_ERR_INVALID_STATE) {
-    if (generationCurrent && err != ESP_ERR_INVALID_STATE) r79RetryExhausted++;
+  if (nextIndex >= 3U || !deadlineAllowsRetry) {
+    r79RetryExhausted++;
     r79RetryPending = false;
     r79RetryIndex = 0;
     r79RetryOriginKind = R79LAB_TX_NONE;
     r79RetryDueMs = 0;
     r79RetryGeneration = 0u;
-    r79RetryApOnly = false;
-    r79RetryApGeneration = 0u;
   } else {
     r79RetryIndex = nextIndex;
     r79RetryDueMs = retryNow + nextDelayMs;
     r79RetryScheduled++;
   }
   portEXIT_CRITICAL(&r79LabMux);
+  xSemaphoreGive(canTxBarrierMutex);
 }
 
 // Mode 1 production transport. Accepted stock MUX1 uses the selected historical
-// admission budget (Fast Echo or 2 ms with unlocked yields). Recovery
+// initial enqueue wait (zero-wait Fast Echo or bounded 2 ms Wait). Recovery
 // remains bounded, and accepted stock MUX2 owns one configurable quiet slot.
 static bool r79FixedFastEcho(const twai_message_t &src) {
   if (src.data_length_code < 8 || readMuxID(src.data) != 1u) return false;
   const uint32_t apGeneration = r79ApGateGenerationSnapshot();
   const uint32_t now = (uint32_t)millis();
-  uint8_t policyReason = p4_r79_timing::NONE;
-  if (!r79FastReactiveGateOpen(&policyReason)) {
-    p4R79TimingGateRejected(p4CanBusB(), &src, 0u, ESP_ERR_INVALID_STATE, policyReason, p4CanReadinessMask());
-    return false;
-  }
+  if (!r79FastReactiveGateOpen()) return false;
 
   uint8_t bit18Policy, waitMode;
   portENTER_CRITICAL(&r79LabMux);
   bit18Policy = r79Bit18Policy;
   waitMode = r79Mode1TxWaitMode;
   portEXIT_CRITICAL(&r79LabMux);
-  // Still admit the older authorized fallback, but never spend its selected
-  // wait budget preventing an already queued newer MUX1 from being composed.
-  const uint16_t waitMs = p4CanR79InputCurrent()
-      ? r79Mode1TxWaitMsPure(waitMode) : 0u;
+  const uint16_t waitMs = r79Mode1TxWaitMsPure(waitMode);
 
   twai_message_t out = {};
   out.identifier = 0x3FD;
@@ -4486,9 +4191,34 @@ static bool r79FixedFastEcho(const twai_message_t &src) {
     return true;
   }
 
+  uint8_t priority = summonPriorityStateSnapshot(now);
+  esp_err_t recoveryErr = err;
+  if (err == ESP_ERR_TIMEOUT && summonPriorityAllowsR79QueueClearPure(priority) &&
+      !canTxAdministrativeHold && twaiReady) {
+    if (r79ImmediateClearTransmitQueueGuarded(apGeneration)) {
+      portENTER_CRITICAL(&r79LabMux);
+      r79EmergencyQueueFlushCount++;
+      portEXIT_CRITICAL(&r79LabMux);
+      const esp_err_t retryErr = r79ApGateTransmitGuarded(
+          &out, R79_FIXED_FAST_WAIT_MS_PURE, apGeneration);
+      portENTER_CRITICAL(&r79LabMux);
+      if (retryErr == ESP_OK) r79FlushTriggeredRetryOk++;
+      else r79FlushTriggeredRetryFail++;
+      portEXIT_CRITICAL(&r79LabMux);
+      r79LabRecordTxResult(retryErr == ESP_OK, out, R79LAB_TX_RETRY);
+      r79FastReactiveRecordTxState(retryErr, (uint32_t)millis());
+      if (retryErr == ESP_OK) {
+        r79RetryCancel();
+        return true;
+      }
+      recoveryErr = retryErr;
+    }
+  }
+
   const uint32_t retryNow = (uint32_t)millis();
-  if (r79RetryEligible(retryNow) &&
-      err != ESP_ERR_INVALID_STATE &&
+  priority = summonPriorityStateSnapshot(retryNow);
+  if (summonPriorityAllowsR79QueueClearPure(priority) &&
+      recoveryErr != ESP_ERR_INVALID_STATE &&
       r79FastReactiveGateOpen()) {
     r79RetrySchedule(R79LAB_TX_IMMEDIATE, retryNow, apGeneration);
   }
@@ -4499,9 +4229,6 @@ static bool r79FixedFastEcho(const twai_message_t &src) {
 
 static void r79FixedObserveStock(uint8_t mux, uint32_t nowMs) {
   portENTER_CRITICAL(&r79LabMux);
-  // Invalidate even after FIRE consumed pending: an older periodic request
-  // may still be waiting in the native priority slot. 
-  if (mux <= 2u) __atomic_add_fetch(&r79Mode1PostMux2Generation, 1u, __ATOMIC_ACQ_REL);
   const R79FixedQuietObserveResultPure result =
       r79FixedQuietObserveStockPure(
           r79FixedQuietState, mux, nowMs, r79Mode1ReinjectEnabled,
@@ -4513,8 +4240,6 @@ static void r79FixedObserveStock(uint8_t mux, uint32_t nowMs) {
     r79RetryOriginKind = R79LAB_TX_NONE;
     r79RetryDueMs = 0;
     r79RetryGeneration = 0u;
-    r79RetryApOnly = false;
-    r79RetryApGeneration = 0u;
   }
   portEXIT_CRITICAL(&r79LabMux);
 }
@@ -4559,13 +4284,13 @@ static bool r79DmsWorkPendingSnapshot() {
 }
 
 static bool r79DmsOnlyTransmit(const twai_message_t &src) {
+  if(p4CanParkTxBlocked())return false; // Park/Summon blocks DMS-only emission.
   if (src.data_length_code < 8u || readMuxID(src.data) != 1u ||
       !r79DmsControlActive() || canTxAdministrativeHold || !twaiReady) return false;
   twai_message_t out = src;
   out.flags = 0;
   if (!getBit(out.data, R79LAB_ENABLE_CABIN_CAMERA_BIT)) return false;
-  const esp_err_t err = mux1DisplayTransmit(&out, canTxEpochSnapshot(), CAN_TX_FRESH_VH, false,
-      (uint32_t)millis(), true);
+  const esp_err_t err = mux1DisplayTransmit(&out, canTxEpochSnapshot(), CAN_TX_FRESH_VH, true);
   portENTER_CRITICAL(&r79LabMux);
   if (err == ESP_OK) r79DmsOnlyTxOk++; else r79DmsOnlyTxFail++;
   portEXIT_CRITICAL(&r79LabMux);
@@ -4595,58 +4320,15 @@ static bool r79ProcessStockFrame(const twai_message_t &src, uint8_t mux,
   return r79Claimed;
 }
 
-static void visionControlObserveBody(const struct CanFrame &src, uint32_t txEpoch,
-                                 uint32_t receivedMs = (uint32_t)millis()) {
-  if ((src.can_id & ~0x7FFu) != 0u || src.can_id != 0x3FDu ||
-      src.can_dlc != 8u || readMuxID(src.data) != 1u ||
-      !visionControlBusSupported(VISION_CONTROL_BODY_PURE)) return;
-  const uint32_t displayGeneration = __atomic_load_n(&r79ApGateGeneration, __ATOMIC_ACQUIRE);
-  visionControlCacheStock(VISION_CONTROL_BODY_PURE, src.data, txEpoch, receivedMs);
-  if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) return;
-  struct CanFrame out = src;
-  const bool generationValid = displayGeneration ==
-      __atomic_load_n(&r79ApGateGeneration, __ATOMIC_ACQUIRE);
-  const NativeATxResultReason ready = canTxAdministrativeHold ? NATIVE_A_TX_EPOCH_MISMATCH :
-      !nativeAReady ? NATIVE_A_TX_NATIVE_A_NOT_READY : canTxBarrierState.epoch != txEpoch ? NATIVE_A_TX_EPOCH_MISMATCH :
-      !canTxBarrierAllowsMaskedPure(canTxBarrierState, txEpoch, CAN_TX_FRESH_PARTY) ? NATIVE_A_TX_FRESH_MASK : NATIVE_A_TX_OK;
-  if (generationValid && ready == NATIVE_A_TX_OK &&
-      (uint32_t)((uint32_t)millis() - receivedMs) <= VISION_CONTROL_FRESH_MS_PURE &&
-      visionControlBusSupported(VISION_CONTROL_BODY_PURE)) {
-    const bool visionChanged = visionControlApplyFinal(out.data, VISION_CONTROL_BODY_PURE);
-    if (!visionChanged) { xSemaphoreGive(canTxBarrierMutex); return; }
-    const esp_err_t result = p4CanSendFrame(&out);
-    const bool ok = result == ESP_OK;
-    visionControlRecordTx(visionChanged, VISION_CONTROL_BODY_PURE, ok);
-    canATraceRecordTx(&out, ok ? NATIVE_A_TX_OK : NATIVE_A_TX_SEND_ERROR, result, CAN_TX_TRACE_SOURCE_DEFAULT);
-
-  }
-  xSemaphoreGive(canTxBarrierMutex);
-}
-
-static void visionControlObserveStock(const twai_message_t &src, uint32_t txEpoch,
-                                  bool stockClaimed,
-                                  uint32_t receivedMs = (uint32_t)millis()) {
-  if (src.extd || src.rtr || src.identifier != 0x3FDu || src.data_length_code != 8u || readMuxID(src.data) != 1u) return;
-  if (stockClaimed || r79DmsWorkPendingSnapshot()) return;
-  (void)mux1DisplayTransmit(&src, txEpoch, CAN_TX_FRESH_VH, true, receivedMs);
-}
-
-
-
 static void r79TransportTick() {
   r79FixedTick();
 }
 
 // A native relevant-boundary check permits periodic work despite unrelated
-// RX backlog. Until ready, preserve quiet/retry reservations and service only
-// immediate recovery; native admission and hardware load recheck the boundary.
-static void r79TransportSliceTick(bool allowPeriodic) {
-  if (allowPeriodic) { r79FixedTick(); return; }
-  portENTER_CRITICAL(&r79LabMux);
-  const bool immediate = r79RetryPending &&
-      r79RetryOriginKind == R79LAB_TX_IMMEDIATE;
-  portEXIT_CRITICAL(&r79LabMux);
-  if (immediate) r79LabRetryTick();
+// RX backlog does not add a native admission filter to the legacy FIFO path.
+static void r79TransportSliceTick(bool /*allowPeriodic*/) {
+  // v3.29.3 services the quiet slot and recovery without a native RX-sequence gate.
+  r79FixedTick();
 }
 
 // Each legacy settings group is committed as one versioned NVS value. The
@@ -4878,7 +4560,7 @@ static esp_err_t tlsscTransmitGuarded(const twai_message_t *out,
   return err;
 }
 
-#include "fsd_settings.h"
+#include "dcas_settings.h"
 #include "service_settings.h"
 
 static void injectTLSSC(const twai_message_t &src) {
@@ -4933,10 +4615,7 @@ static void injectTLSSC(const twai_message_t &src) {
       }
     }
 
-    // FSD may independently request a composed MUX0 echo.
-
-
-    const esp_err_t err = fsdSettingsTransmit(src, out, tlsscTx, txEpoch, now);
+    const esp_err_t err = transmitTlsscDcasMux0(src, out, tlsscTx, txEpoch, now);
     if (!tlsscTx) return;
     portENTER_CRITICAL(&stateMux);
     if (tlsscClearTx) {
@@ -5588,13 +5267,16 @@ static void r79CfgLoad() {
       "m1delay", R79_FIXED_QUIET_DELAY_MS_PURE);
   r79CfgReadOk = prefs.ok(); prefs.end();
   if (!r79CfgReadOk) return;
+  // Ignore retired bits 3/5; bit 4 retains the Park/Summon block setting.
   R79ApGateConfigPure apConfig = {
       (apPacked & 1u) != 0u, (uint8_t)((apPacked >> 1) & 1u),
-      (uint8_t)((apPacked >> 8) & 0xFFu), (apPacked & 4u) != 0u};
-  if ((apPacked & ~0xFF07u) || apConfig.delaySeconds < 2u || apConfig.delaySeconds > 10u)
+      (uint8_t)((apPacked >> 8) & 0xFFu), (apPacked & 4u) != 0u,
+      (apPacked & 16u) != 0u};
+  if ((apPacked & ~0xFF3Fu) || apConfig.delaySeconds < 2u || apConfig.delaySeconds > 10u)
     apConfig = {false, R79_AP_GATE_BLOCK_PURE, 2u};
   portENTER_CRITICAL(&stateMux);
   r79ApGateConfig = apConfig;
+  p4CanSetParkTxSettings(apConfig.blockTxInPark);
   r79ApGateSession = {};
   portEXIT_CRITICAL(&stateMux);
   portENTER_CRITICAL(&r79LabMux);
@@ -5622,19 +5304,22 @@ static bool r79ApControlApply(const R79ApGateConfigPure &next) {
   portENTER_CRITICAL(&stateMux);
   const bool unchanged = r79ApGateConfig.enabled == next.enabled &&
       r79ApGateConfig.mode == next.mode && r79ApGateConfig.delaySeconds == next.delaySeconds &&
-      r79ApGateConfig.allowManualDriving == next.allowManualDriving;
+      r79ApGateConfig.allowManualDriving == next.allowManualDriving &&
+      r79ApGateConfig.blockTxInPark == next.blockTxInPark;
   portEXIT_CRITICAL(&stateMux);
   if (unchanged) return true;
   Preferences p;
   if (!p.begin("r79", false)) return false;
   const uint32_t packed = (next.enabled ? 1u : 0u) | ((uint32_t)next.mode << 1) |
-      ((next.allowManualDriving ? 1u : 0u) << 2) | ((uint32_t)next.delaySeconds << 8);
+      ((next.allowManualDriving ? 1u : 0u) << 2) |
+      ((next.blockTxInPark ? 1u : 0u) << 4) | ((uint32_t)next.delaySeconds << 8);
   const bool saved = P4_CAN_DIAG_NVS_WRITE(1, p.putUInt("apctl", packed)) == sizeof(uint32_t);
   p.end();
   if (!saved) return false;
   if (xSemaphoreTake(canTxBarrierMutex, portMAX_DELAY) != pdTRUE) return false;
   portENTER_CRITICAL(&stateMux);
   r79ApGateConfig = next;
+  p4CanSetParkTxSettings(next.blockTxInPark);
   r79ApGateSession = {};
   __atomic_add_fetch(&r79ApGateGeneration, 1u, __ATOMIC_ACQ_REL);
   updateR79ManualSuppressionLocked((uint32_t)millis(), true);

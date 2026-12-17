@@ -1,9 +1,76 @@
-# P4-CAN Universal v3.35.3 — 2026-11-19
+# P4-CAN Universal v3.39.0 — 2026-12-16
 
+## SmartShift / Unlock-more / YL integration — 2026-12-16
+
+- Replace the Service Mode TLSSC replay path with the Unlock-more anti-restart engine and expose the TLSSC anti-restart control; retain the existing Restore setting separately.
+- Allow only the TLSSC anti-restart `0x331` replay to bypass the TX Park/Summon block while retaining the other replay admission gates.
+- Replace the Lighting page with the Unlock-more layout and add Experimental > Opening door lights using the automatic door-hazard behavior.
+- Simplify dashboard temperature display to keep only `headerChipTemp`, repair the Home Metrics three-card layout, and update the standalone preview controls.
+- Add the FSD AP State presentation, including the FSD6 color mode, and add Baicyber to the About developers list.
+- Integrate the compatible SmartShift features from P4can-unlock-more: brake bypass, per-brake-cycle shift limit, steering-wheel D/R mappings, retained wheel authorization and right-wheel press-to-P.
+- Add Park radar side thresholds, rear-clearance selection, brake-light synchronization and bounded Park retransmission.
+- Add versioned SmartShift configuration migration: preserve legacy 16/18/20/22/26/28-byte records, write the v5 format, and retain the v4 extension through the v6 wrapper.
+- Extend SmartShift status and control APIs with wheel, radar, configuration and journal information; add the matching controls to the English, Simplified Chinese and Traditional Chinese dashboards and demos.
+- Add `gearStalkYieldActive()` with an eight-second handoff window after a real `0x229` stalk edge so SmartShift yields to manual shifting.
+- Add YL logical-bus routing for SmartShift input frames and templates, allow SmartShift on the YL profile, and transmit through the profile's route A (PARTY on YL, BODY on standard profiles).
+- Keep the optional Unlock-more FFLab reference out of the v3.36 lighting runtime while preserving the lighting path.
+- Update the firmware identity and standalone demo previews to v3.39.0. Final firmware binaries were not rebuilt for this version bump.
+
+# P4-CAN Universal v3.36.0 — 2026-11-24
+
+## Dashboard and experimental features update — 2026-12-16
+
+- Remove Continuous AP from Experimental in all dashboard sources and demos. Remove its runtime/FSM, settings API, startup loading and CAN observation/service hooks, together with its dedicated arbitration and persistence test. Retain the general CAN transmission guards and historical diagnostic source identifiers. Regenerate embedded dashboard resources; no firmware compilation.
+
+- Add Unlimited Summon and Seat Control under Settings > Experimental, using the corresponding features from P4can-unlock-more.
+- Add Seat Control position commands, saved occupied/unoccupied positions, lumbar controls, five massage modes and automatic recall settings.
+- Update the English, Simplified Chinese and Traditional Chinese dashboard sources and offline demos with the new panels. Add simulated API responses for the demo controls.
+- Match the Seat Control layout and styles from P4can-unlock-more: driver/passenger tabs, selected-seat badge, diagnostic rows and separate memory, lumbar and massage cards.
+- Translate the imported Chinese Seat Control labels and descriptions into English in dashboard_source.html and dashboard_demo.html. Retain native language names in the language selector.
+- Regenerate the embedded dashboard HTML resources. JavaScript syntax and browser checks passed for the demos, including seat selection, the selected-seat badge and mobile layout. No firmware compilation or vehicle validation was performed for these changes.
+
+- Change Summon Test to send one CHASSIS 0x3DB echo on every eligible received 0x3DB, copying the latest fresh CHASSIS 0x309 latitude/longitude even when the phone coordinates already match. Preserve phone accuracy and existing enable/global-block/freshness guards; no transmission is triggered by 0x309 alone. Extend host regression for repeated identical positions and updated vehicle coordinates.
+- Restore v3.29.3 R79 Mode 1 FIFO transport and recovery: use the selected ordinary TWAI enqueue wait (0/2 ms), check authorization/generation before enqueue, and remove native R79 priority, RX-sequence yielding, queued-frame permission expiry and AP/P-only recovery extensions from this path. Restore READY/ACTIVE timeout purge plus immediate retry and the original 5/15/30 ms retry reservation behavior. Restore MUX2 quiet-slot arm/cancel/service behavior and the 340 ms window; retain current configurable timing, bit policy, dashboard controls, bus profiles and final DMS/vision/ULC composition. Keep explicit global injection/maintenance blocks. Add an immutable v3.29.3 transport fixture and differential host tests using the actual current FIFO driver and IRQ dispatch. No firmware build or vehicle test.
+
+- Add R79 Mode > Summon > Summon Test, saved OFF by default. Cache fresh valid CHASSIS 0x309 vehicle coordinates and echo them only on received CHASSIS 0x3DB phone-location frames. Copy identical signed microdegree coordinate bits0–56 exactly; preserve the phone accuracy bits57–63 (different source/target scales). Reject malformed frames, out-of-range/stale fixes, epoch/profile changes, passive/administrative holds and Disable EU/Summon Injection. Use the ordinary guarded sender, with no bypass, fabricated template or periodic replay. Update EN/zh-CN/zh-TW source/demo pages and embedded resources; add host tests.
+
+
+- Fix isa chime suppress
+- removed FSD visualisation
+
+# P4-CAN Universal v3.35.9 — 2026-11-24
+
+- Fix TSL9 mode scroll always up.
+- Corrected TW text length.
+- Added FSD status & color theme in dashboard
+
+# P4-CAN Universal v3.35.8 — 2026-11-24
+
+- Enable TLSSC in autosteer.
+- added FR in Country / Map.
+- Added toggle to disable EU/Summon Injection blocking Summon in R79 mode tab.
+- Add Traditional Chinese (繁體中文, zh-TW).
+- Restore Confirm-Free Lane Change setting
+- Include Reboot fix from @baicyber
+
+# P4-CAN Universal v3.35.5 — 2026-11-21
+
+- Embed both English and Simplified Chinese dashboards in one firmware, retaining their separate HTML sources. Add Settings > Language below About; save the selection in features/uiLanguage, default to English when absent/invalid, and reload only the web page. Add GET/POST /api/dashboard/language and serve the selected gzip with Content-Language/no-store. Generate both headers through build_dashboard.py and embed_dashboard.py. Build scripts now prepare isolated bilingual sketches for REV1.X/REV3.X (four final OTA/fullflash files); REV3 uses the same pipeline. Update both demos with language navigation.
+
+- Add High Beam Strobe and Rear Fog Strobe triple-PULL starts BODY 0x249 high beam at 70 ms ON/OFF, another pull stops it;
+ the right-wheel hold + left-wheel scroll-down gesture triggers twenty BODY 0x273 rear-fog flashes. 
+ High-beam strobe is limited to stalk profiles
+- Renamed the displayed Model Y L vehicle profile to Model Y/YL 2026.
+
+# P4-CAN Universal v3.35.4 — 2026-11-20
+- Restore TLSSC settings
+-Suspend FSD visualisation using driver door button. When enabled, an existing driver-door-button rising edge outside fresh confirmed AP toggles and saves Enable FSD injections.
+
+# P4-CAN Universal v3.35.3 — 2026-11-19
 
 - Fix R79 injection error after AP disengage/reengage.
 - Add Lighting Features
-- Add AP Forced High Beam and Dynamic Brake Light (Off / Light press / Hard press) to Lighting Features in standard and Chinese dashboards.
+- Add AP Forced High Beam and Dynamic Brake Light (Off / Light press / Hard press) to Lighting Features.
 Isolate implementation in lighting/: reuse the supplied pure reference, persist settings in features/lighting, add /api/lighting/stats and /api/lighting/update, observe all three physical RX routes and service from a dedicated task. AP permission requires a driver PUSH, stops on AP exit/staleness, writes BODY 0x3E9 and can send four checksum-correct 0x249 PUSH frames on fresh dark feedback. Dynamic brake uses pedal input, fresh D/speed >8 km/h and only the 0x3E9 brake-request bit. Preserve transport/recovery gates and normal blinker priority. 
 - Add Compile-P4-Variants.cmd / .ps1 to build postv3 and prev3 using the requested 32M flash, app3M_fat9M_16MB partition, PSRAM and USB options. Isolate firmware, compiler work files and logs in build_variants/<variant>; support dry run and report failures.
 
@@ -15,7 +82,6 @@ Isolate implementation in lighting/: reuse the supplied pure reference, persist 
 - Added experimental SmartShift feature from https://github.com/kl79613/P4Can-automatic-shifting
 - Add the S3XY action FSD Visualisation. 
 - Restore Settings > Auto Lane Change Enable. 
-- Add S3XY button support for lane change on standard AP configuration: LEFT emits DOWN_2 (0x8), RIGHT emits UP_2 (0x4).
 
 # P4-CAN Universal v3.35.0 — 2026-11-17
 

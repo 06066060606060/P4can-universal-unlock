@@ -30,15 +30,15 @@ P4TwaiVehicleContext captured{};
 void p4TwaiDiagPublishVehicleContext(const P4TwaiVehicleContext *context){
  assert(context&&lockDepth==1);captured=*context;++published;
 }
-int8_t gear118State=-1,gear186State=-1;
-uint8_t gear118Raw=0,gear186Raw=0,dasAutopilotState4=0;
-uint32_t gear118Ms=0,gear186Ms=0,lastDASStatusMillis=0,lastAcaMillis=0,lastSprMillis=0;
-bool dasAutopilotStateValid=false,gateSummoning=false,acaValid=false,sprValid=false,allow186=true;
+int8_t gear118State=-1;
+uint8_t gear118Raw=0,dasAutopilotState4=0;
+uint32_t gear118Ms=0,lastDASStatusMillis=0,lastAcaMillis=0,lastSprMillis=0;
+bool dasAutopilotStateValid=false,gateSummoning=false,acaValid=false,sprValid=false;
 constexpr uint32_t SUMMON_GEAR_FRESH_MS=3000,SUMMON_ACA_FRESH_MS=750,SUMMON_SPR_FRESH_MS=2500;
-SummonGearDecisionPure summonFreshGearDecisionLocked(uint32_t now){
- assert(lockDepth==1);
- return summonFreshGearPure(now,{gear118State,gear118Ms,gear118State>=0},
-   {gear186State,gear186Ms,gear186State>=0},allow186,SUMMON_GEAR_FRESH_MS);
+static SummonGearDecisionPure summonFreshGearDecisionLocked(uint32_t now) {
+  const SummonGearObservationPure gear118 = {
+      gear118State, gear118Ms, gear118State >= 0};
+  return summonFreshGearPure(now, gear118, SUMMON_GEAR_FRESH_MS);
 }
 ''' + publisher + r'''
 void publish(uint32_t now){
@@ -51,9 +51,8 @@ int main(){
  publish(10000);
  assert(!captured.gearValid&&captured.gearSource==0&&captured.gearObservedMs==0);
  assert(!captured.apValid&&!captured.summonValid&&!captured.summonActive&&captured.summonObservedMs==0);
- // Fresh primary wins over more recent fallback, retaining the raw gear enum.
+ // Fresh 0x118 retains its raw gear enum.
  gear118State=0;gear118Raw=4;gear118Ms=9000;
- gear186State=1;gear186Raw=1;gear186Ms=9900;
  dasAutopilotStateValid=true;dasAutopilotState4=3;lastDASStatusMillis=1;
  acaValid=sprValid=gateSummoning=true;lastAcaMillis=9500;lastSprMillis=8000;
  publish(10000);
@@ -67,16 +66,16 @@ int main(){
  // Inclusive freshness boundaries and first stale millisecond.
  gear118Ms=7000;lastAcaMillis=9250;lastSprMillis=7500;publish(10000);
  assert(captured.gearValid&&captured.gearSource==1&&captured.summonValid);
- publish(10001);assert(captured.gearValid&&captured.gearSource==2&&captured.gear==1&&captured.gearObservedMs==9900);
+ publish(10001);assert(!captured.gearValid&&captured.gearSource==1&&captured.gear==4&&captured.gearObservedMs==7000);
  assert(!captured.summonValid&&captured.summonActive&&captured.summonObservedMs==7500);
- // Profile-disallowed fallback keeps stale primary evidence, marked invalid.
- allow186=false;publish(10001);
+ // Stale 0x118 is retained as diagnostic evidence only.
+ publish(10001);
  assert(!captured.gearValid&&captured.gearSource==1&&captured.gear==4&&captured.gearObservedMs==7000);
- // Stale fallback is still exported as raw evidence when primary is unknown.
- gear118State=-1;gear186Ms=2;publish(10001);
- assert(!captured.gearValid&&captured.gearSource==2&&captured.gear==1&&captured.gearObservedMs==2);
+ // No alternate source is exported when 0x118 is unknown.
+ gear118State=-1;publish(10001);
+ assert(!captured.gearValid&&captured.gearSource==0&&captured.gearObservedMs==0);
  // Recovery invalidation clears validity, regardless of retained timestamps/raw.
- gear186State=-1;dasAutopilotStateValid=false;acaValid=sprValid=false;
+ dasAutopilotStateValid=false;acaValid=sprValid=false;
  publish(10001);assert(!captured.gearValid&&captured.gearSource==0&&captured.gearObservedMs==0);
  assert(!captured.apValid&&captured.apState==3&&captured.apObservedMs==1);
  assert(!captured.summonValid&&captured.summonActive&&captured.summonObservedMs==0);
@@ -96,7 +95,7 @@ int main(){
  // Freshness is independent of derived active state; active=false can be valid.
  gateSummoning=false;publish(5);assert(!captured.summonActive&&captured.summonValid);
  lastAcaMillis=0;publish(5);assert(!captured.summonValid);
- puts("PASS: production vehicle-context publication, lock ownership, primary/fallback/raw retention, validity, stale evidence and rollover ages");
+ puts("PASS: production vehicle-context publication, lock ownership, 0x118-only raw retention, validity, stale evidence and rollover ages");
 }
 '''
 with tempfile.TemporaryDirectory() as directory:

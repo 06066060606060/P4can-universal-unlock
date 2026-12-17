@@ -94,6 +94,11 @@ esp_err_t twai_transmit_v2(twai_handle_t h,const twai_message_t*f,TickType_t wai
 }
 static unsigned priorityCalls=0;
 static p4_twai_priority_guard_t priorityGuard{};
+static unsigned restoreNowCalls=0;
+extern "C" esp_err_t p4_twai_transmit_restore_now_v2(twai_handle_t h,const twai_message_t*f){++restoreNowCalls;return twai_transmit_v2(h,f,0);}
+static unsigned hcEchoDriverCalls=0;
+extern "C" esp_err_t p4_twai_transmit_hardcore_echo_now_v2(twai_handle_t h,const twai_message_t*stock,const twai_message_t*f){assert(hcEchoPairPure(stock->data,f->data));++hcEchoDriverCalls;return twai_transmit_v2(h,f,0);}
+extern "C" void p4_twai_set_park_tx_mode_v2(twai_handle_t,uint8_t){}
 extern "C" esp_err_t p4_twai_transmit_r79_v2(twai_handle_t h,const twai_message_t*f,const p4_twai_priority_guard_t*g){
  ++priorityCalls;priorityGuard=*g;return twai_transmit_v2(h,f,0);
 }
@@ -324,5 +329,33 @@ int main(){
  assert(configs[2].controller_id==2&&configs[2].tx_io==26&&configs[2].rx_io==27);
  assert(p4CanReinstall(0,true)&&configs[0].tx_io==22&&configs[0].rx_io==23&&configs[0].mode==TWAI_MODE_LISTEN_ONLY);
  assert(p4CanStopAll());
+ // Only tagged Restore on its existing profile-specific route bypasses Park/Summon.
+ for(uint8_t selected:{1u,3u}){
+  profile=selected;for(uint8_t bus=0;bus<3;++bus)assert(p4CanInstall(bus,false));p4CanExtraFresh=true;
+  {
+   p4CanObserveParkGear(true);p4CanSetParkTxSettings(true);
+   CanFrame restore{};restore.bus=selected==1?P4_PARTY:P4_CHASSIS;restore.can_id=0x331;restore.can_dlc=6;restore.data[0]=0xDB;
+   assert(p4CanSendFrame(&restore)==ESP_ERR_INVALID_STATE);
+   unsigned calls=restoreNowCalls;assert(p4CanSendFrame(&restore,P4_CAN_TX_SOURCE_TLSSC_RESTORE)==ESP_OK&&restoreNowCalls==calls+1);
+   restore.can_dlc=8;assert(p4CanSendFrame(&restore,P4_CAN_TX_SOURCE_TLSSC_RESTORE)==ESP_OK);
+   restore.can_id=0x339;assert(p4CanSendFrame(&restore,P4_CAN_TX_SOURCE_TLSSC_RESTORE)==ESP_ERR_INVALID_STATE);restore.can_id=0x331;
+   restore.bus=P4_BODY;assert(p4CanSendFrame(&restore,P4_CAN_TX_SOURCE_TLSSC_RESTORE)==ESP_ERR_INVALID_STATE);
+  }
+  p4CanSetParkTxSettings(false);p4CanObserveParkGear(false);assert(p4CanStopAll());
+ }
+ // The dedicated HC route preserves physical origin and bypasses only its selected condition.
+ for(uint8_t selected:{1u,3u})for(uint32_t mask:{1u,2u,3u}){
+  profile=selected;hcEchoSettings=(mask<<8)|1u;p4CanObserveParkGear(true);p4CanSetParkTxSettings(true);
+  for(uint8_t bus=0;bus<3;++bus)assert(p4CanInstall(bus,false));
+  if(selected==1)assert(configs[P4_CHASSIS].mode==((mask&1u)?TWAI_MODE_NORMAL:TWAI_MODE_LISTEN_ONLY));
+  for(uint8_t bus=0;bus<3;++bus){
+   CanFrame stock{};stock.bus=bus;stock.can_id=0x3fd;stock.can_dlc=8;stock.data[0]=1;stock.data[2]=0x42;CanFrame patched=stock;patched.data[5]|=0x80;
+   const bool expected=(bus==P4_CHASSIS&&(mask&1u))||(bus==P4_PARTY&&(mask&2u));const auto count=hcEchoDriverCalls;
+   assert((p4CanSendHardcoreEcho(stock,patched)==ESP_OK)==expected);assert(hcEchoDriverCalls==count+expected);
+   if(expected)assert(sendBus==bus&&sent.data[2]==0x42&&sent.data[5]==0x80);
+   patched.data[2]^=1;assert(p4CanSendHardcoreEcho(stock,patched)==ESP_ERR_INVALID_ARG);
+  }
+  assert(p4CanStopAll());hcEchoSettings=0x100u;p4CanSetParkTxSettings(false);p4CanObserveParkGear(false);
+ }
  puts("PASS: five profiles, pin maps, origin-preserving TX, three listen-only controllers, invalid frames, partial init/teardown, recovery timeout, USB v2 and third-bus capture");
 }

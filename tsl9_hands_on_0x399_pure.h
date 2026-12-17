@@ -127,7 +127,7 @@ struct Tsl9DasTransformResultPure {
 };
 
 // Compose independent ISA and Nag mutations before updating the counter and
-// checksum. ISA suppresses speed warnings during active AP regardless of
+// checksum. ISA suppresses speed warnings regardless of AP and
 // Hands-On state; Nag retains its original stock Hands-On predicates.
 static inline Tsl9DasTransformResultPure
 tsl9ApplyDasTransformForCanIdPure(
@@ -143,7 +143,7 @@ tsl9ApplyDasTransformForCanIdPure(
   result.apActive = activeNow;
   const uint8_t handsOn = (uint8_t)((data[5] >> 2) & 0x0Fu);
   result.handsOnBefore = handsOn;
-  if (!activeNow || (!handsOnEnabled && !isaChimeSuppress)) return result;
+  if ((!activeNow || !handsOnEnabled) && !isaChimeSuppress) return result;
 
   const bool insideDowngradeWindow =
       tsl9DowngradeWindowSanitizePure(downgradeWindow) ==
@@ -158,7 +158,7 @@ tsl9ApplyDasTransformForCanIdPure(
       tsl9SequenceSanitizePure(sequence) ==
           TSL9_SEQUENCE_V82_ORIGINAL_PURE
           ? originalTarget : extendedTarget;
-  if (handsOnEnabled && insideDowngradeWindow && downgradeTarget) {
+  if (activeNow && handsOnEnabled && insideDowngradeWindow && downgradeTarget) {
     data[5] = (uint8_t)((data[5] & 0xC3u) |
                         (TSL9_HANDS_ON_DETECTED_PURE << 2));
     result.handsOnModified = true;

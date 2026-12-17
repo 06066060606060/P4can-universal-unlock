@@ -56,6 +56,15 @@ int main() {
   cfg.obstacleThresholdCm=100; assert(gearshift::configValid(cfg)); ++checks;
   Decision decision{true,Target::Reverse,"TEST"};
   SafetyInputs in=safe(); ExecutionEngine engine; TemplateObserver templates; fill229(templates.v12,1000);
+  {
+    Config automatic=cfg; automatic.protocol=Protocol::Auto;
+    auto restricted=engine.service(1000,true,in,automatic,decision,templates,Protocol::V13V14);
+    assert(!restricted.send && restricted.reason==Deny::ProfileUnavailable);++checks;
+    auto ambiguous=templates; fill678(ambiguous.v13V14,1000);
+    restricted=engine.service(1000,true,in,automatic,decision,ambiguous,Protocol::V13V14);
+    assert(!restricted.send && restricted.reason==Deny::TemplateAmbiguous);++checks;
+    assert(engine.state.sends==0);++checks;
+  }
   in.brakeApply=0; auto blocked=engine.service(1000,true,in,cfg,decision,templates);
   assert(!blocked.send && blocked.reason==Deny::BrakeInvalid); ++checks;
   // Model Y Juniper reports driver state 2 with apply=0. Only that runtime
@@ -74,6 +83,7 @@ int main() {
 
   in=safe(); auto sent=engine.service(1000,true,in,cfg,decision,templates);
   assert(sent.send && sent.canId==0x229 && sent.dlc==3 && sent.reason==Deny::Ready); ++checks;
+  assert(engine.state.lastCanId == sent.canId); ++checks;
   auto wait=engine.service(1010,true,in,cfg,decision,templates);
   assert(!wait.send && wait.reason==Deny::WaitConfirm); ++checks;
   in.gear=2; auto done=engine.service(1020,true,in,cfg,decision,templates);
@@ -167,25 +177,55 @@ int main() {
     in.gear=1;++in.brakeEpoch;fill229(templates.v12,8000);
     assert(smooth.service(8000,true,in,cfg,decision,templates).send);++checks;
   }
-  // All previous persisted record sizes migrate with safe new-field defaults.
+  // All previous persisted record sizes migrate with safe new-field defaults;
+  // Unlock-more v5 fields round-trip, while v4 extension bytes are retained in
+  // the target-only v6 wrapper.
   {Config old=active229();old.steeringFallback=true;old.parkSteeringFallback=true;old.hardCutSpeedKph=12;
-    uint8_t bytes[22];serializeConfig(old,bytes);Config loaded;
-    assert(deserializeConfig(bytes,22,loaded)&&loaded.hardCutSpeedKph==12&&loaded.parkSteeringFallback);++checks;
+    old.parkSideThresholdCm=75;old.parkRearDeltaCm=350;old.brakeBypass=true;old.shiftLimit=4;
+    old.scrollEnabled=true;old.scrollBrakeAuth=true;old.scrollLP=1;old.scrollLN=2;
+    old.scrollRP=3;old.scrollRN=4;old.pressParkMode=2;
+    uint8_t bytes[kConfigV5Size]={};Config loaded;
+    assert(serializeConfig(old,bytes)==kConfigV5Size && bytes[0]==5);++checks;
+    assert(deserializeConfig(bytes,kConfigV5Size,loaded)&&loaded.brakeBypass&&loaded.shiftLimit==4&&
+           loaded.scrollEnabled&&loaded.scrollBrakeAuth&&loaded.scrollLP==1&&loaded.scrollLN==2&&
+           loaded.scrollRP==3&&loaded.scrollRN==4&&loaded.pressParkMode==2&&
+           loaded.parkSideThresholdCm==75&&loaded.parkRearDeltaCm==350);++checks;
+    uint8_t small[22]={};assert(serializeConfig(old,small)==0 && small[0]==0);++checks;
+
+    uint8_t legacy4[kConfigV4Size]={};memcpy(legacy4,bytes,24);legacy4[0]=4;
+    legacy4[24]=1;legacy4[25]=2;legacy4[26]=3;legacy4[27]=0;
+    assert(deserializeConfig(legacy4,kConfigV4Size,loaded)&&loaded.enabled&&loaded.hasV4Extension);++checks;
+    uint8_t saved[kConfigV6Size]={};assert(serializeConfig(loaded,saved)==kConfigV6Size&&saved[0]==6&&
+      saved[32]==1&&saved[33]==2&&saved[34]==3&&saved[26]==0&&saved[27]==1);++checks;
+    assert(deserializeConfig(saved,kConfigV6Size,loaded)&&loaded.hasV4Extension&&loaded.v4Extension[2]==3);++checks;
+    legacy4[27]=1;assert(!deserializeConfig(legacy4,sizeof(legacy4),loaded));++checks;
+
+    memcpy(bytes, saved, 24);bytes[0]=3;bytes[24]=1;assert(!deserializeConfig(bytes,kConfigV3Size,loaded));++checks;
+    serializeConfig(old,bytes);bytes[20]=9;assert(!deserializeConfig(bytes,kConfigV5Size,loaded));++checks;
+    serializeConfig(old,bytes);bytes[22]=bytes[23]=0;assert(!deserializeConfig(bytes,kConfigV5Size,loaded));++checks;
+    serializeConfig(old,bytes);bytes[28]=0x0C;assert(!deserializeConfig(bytes,kConfigV5Size,loaded));++checks;
+    serializeConfig(old,bytes);bytes[29]=0x09;assert(!deserializeConfig(bytes,kConfigV5Size,loaded));++checks;
+
+    // Historical records have zero reserved bytes at offsets 20 and 21.
+    uint8_t legacy22[kConfigV4Size]={};memcpy(legacy22,bytes,22);legacy22[0]=2;legacy22[20]=legacy22[21]=0;
+    assert(deserializeConfig(legacy22,22,loaded)&&loaded.hardCutSpeedKph==12&&loaded.parkSteeringFallback);++checks;
     assert(loaded.enabled);++checks;
-    bytes[0]=1;bytes[18]=bytes[19]=0;
-    assert(deserializeConfig(bytes,20,loaded)&&loaded.steeringFallback&&loaded.hardCutSpeedKph==10&&!loaded.parkSteeringFallback);++checks;
+    assert(loaded.parkSideThresholdCm==30&&loaded.parkRearDeltaCm==180&&!loaded.hasV4Extension&&
+           !loaded.brakeBypass&&loaded.shiftLimit==1&&!loaded.scrollEnabled&&!loaded.pressParkMode);++checks;
+    uint8_t legacy20[kConfigV4Size]={};memcpy(legacy20,legacy22,20);legacy20[0]=1;legacy20[18]=legacy20[19]=0;
+    assert(deserializeConfig(legacy20,20,loaded)&&loaded.steeringFallback&&loaded.hardCutSpeedKph==10&&!loaded.parkSteeringFallback);++checks;
     assert(!loaded.enabled);++checks;
-    bytes[17]=0;
-    assert(deserializeConfig(bytes,18,loaded)&&!loaded.steeringFallback);++checks;
-    bytes[15]=0;
-    assert(deserializeConfig(bytes,16,loaded)&&loaded.obstacleThresholdCm==60);++checks;
-    for(size_t size=0;size<16;++size){assert(!deserializeConfig(bytes,size,loaded));++checks;}
-    serializeConfig(old,bytes);bytes[18]=7;assert(!deserializeConfig(bytes,22,loaded));++checks;
-    serializeConfig(old,bytes);bytes[19]=2;assert(!deserializeConfig(bytes,22,loaded));++checks;
-    serializeConfig(old,bytes);bytes[5]=3;assert(!deserializeConfig(bytes,22,loaded));++checks;
+    legacy20[17]=0;
+    assert(deserializeConfig(legacy20,18,loaded)&&!loaded.steeringFallback);++checks;
+    legacy20[15]=0;
+    assert(deserializeConfig(legacy20,16,loaded)&&loaded.obstacleThresholdCm==60);++checks;
+    for(size_t size=0;size<16;++size){assert(!deserializeConfig(legacy20,size,loaded));++checks;}
+    legacy22[0]=2;legacy22[18]=7;assert(!deserializeConfig(legacy22,22,loaded));++checks;
+    legacy22[18]=12;legacy22[19]=2;assert(!deserializeConfig(legacy22,22,loaded));++checks;
+    legacy22[19]=1;legacy22[5]=3;assert(!deserializeConfig(legacy22,22,loaded));++checks;
     assert(!deserializeConfig(nullptr,22,loaded));++checks;
-    serializeConfig(old,bytes);bytes[0]=1;
-    assert(deserializeConfig(bytes,22,loaded)&&!loaded.enabled&&loaded.parkSteeringFallback);++checks;
+    legacy22[5]=0;legacy22[0]=1;legacy22[15]=60;
+    assert(deserializeConfig(legacy22,22,loaded)&&!loaded.enabled&&loaded.parkSteeringFallback);++checks;
     serializeConfig(old,bytes);assert(!deserializeConfig(bytes,20,loaded));++checks;
   }
   printf("PASS: %u gear-shift encoder/template/interlock/one-shot checks; one request per brake press, no D/R loop\n",checks);

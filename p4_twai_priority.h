@@ -65,6 +65,13 @@ typedef struct p4_twai_priority_guard {
         = 0
 #endif
         ;
+    // Summon v3.29.3 recovery must observe a full ordinary FIFO as TIMEOUT,
+    // even when the guarded R79 priority slot itself could accept the frame.
+    bool respect_fifo_backpressure
+#ifdef __cplusplus
+        = false
+#endif
+        ;
 } p4_twai_priority_guard_t;
 
 // Ordinary current-state clone: standard 0x3FD/DLC8/MUX1 only. Load directly
@@ -73,6 +80,15 @@ typedef struct p4_twai_priority_guard {
 // retain one-shot requests on failure and recompose from fresh input.
 esp_err_t p4_twai_transmit_mux1_now_v2(twai_handle_t handle,
                                     const twai_message_t *message);
+
+// Dedicated TLSSC Restore and anti-restart: validated 0x331 DATA DLC6/8,
+// target fields both 3. Exempt from Park/Summon block; all other driver
+// guards still apply.
+esp_err_t p4_twai_transmit_restore_now_v2(twai_handle_t handle, const twai_message_t *message);
+// Stock-follow bit47-only exception; never queues or replays a frame.
+esp_err_t p4_twai_transmit_hardcore_echo_now_v2(twai_handle_t handle, const twai_message_t *stock, const twai_message_t *message);
+// Explicit idle-slot TEST echo, validated physical bus/field/mux/checksum pair only.
+
 
 // Single CAN-B RX owner calls this only between fully processed frames.
 // Drains one hardware RX snapshot and services an idle native TX backlog.
@@ -97,6 +113,15 @@ void p4_twai_r79_input_done_v2(twai_handle_t handle, uint32_t sequence);
 esp_err_t p4_twai_transmit_r79_v2(twai_handle_t handle,
                                const twai_message_t *message,
                                const p4_twai_priority_guard_t *guard);
+
+// Park policy: 0 normal, nonzero blocks injections; dedicated Restore API remains available. RX stays active.
+void p4_twai_set_park_tx_mode_v2(twai_handle_t handle, uint8_t mode);
+
+// P4 Party is wired to native controller 2. The pause applies to standard
+// 0x370 data frames, including those already admitted to the ordinary FIFO.
+#define P4_TWAI_PARTY_CONTROLLER 2
+void p4_twai_set_party_370_pause(bool paused);
+bool p4_twai_party_370_paused(void);
 #ifdef __cplusplus
 }
 #endif

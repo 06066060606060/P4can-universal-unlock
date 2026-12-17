@@ -76,6 +76,9 @@ struct Tsl9InputInputsPure {
   // Torque uses warning edges as one-shot immediate triggers. TSL9 keeps its
   // legacy randomized warning repeat while the warning remains active.
   bool warningEdgeOnly;
+  // Finish the balancing DOWN/neutral when only the TSL9 warning clears.
+  // AP-off, manual input, configuration and CAN stops still take priority.
+  bool completeSequenceOnWarningClear = false;
 };
 
 struct Tsl9InputCommandPure {
@@ -213,7 +216,8 @@ class Tsl9InputSchedulerPure {
 
       if (warningFalling && !configuredWarningEdgeOnly_) {
         warningEdgePending_ = false;
-        if (active_ && activeSource_ == TSL9_INPUT_WORK_WARNING_PURE) {
+        if (active_ && activeSource_ == TSL9_INPUT_WORK_WARNING_PURE &&
+            !in.completeSequenceOnWarningClear) {
           cancelWork(TSL9_INPUT_FAILURE_WARNING_CLEARED_PURE, in.nowMs);
           if (configuredPeriodicSeconds_ != 0u) armPeriodic(in.nowMs);
         } else if (!active_ &&

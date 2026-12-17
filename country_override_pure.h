@@ -9,16 +9,18 @@ static constexpr uint8_t COUNTRY_OVERRIDE_STOCK_PURE = 0;
 static constexpr uint8_t COUNTRY_OVERRIDE_US_PURE = 1;
 static constexpr uint8_t COUNTRY_OVERRIDE_KR_PURE = 2;
 static constexpr uint8_t COUNTRY_OVERRIDE_NZ_PURE = 3;
+static constexpr uint8_t COUNTRY_OVERRIDE_FR_PURE = 4;
 
 static inline bool countryOverrideModeValidPure(uint8_t mode) {
   return mode == COUNTRY_OVERRIDE_STOCK_PURE || mode == COUNTRY_OVERRIDE_US_PURE ||
-         mode == COUNTRY_OVERRIDE_KR_PURE || mode == COUNTRY_OVERRIDE_NZ_PURE;
+         mode == COUNTRY_OVERRIDE_KR_PURE || mode == COUNTRY_OVERRIDE_NZ_PURE || mode == COUNTRY_OVERRIDE_FR_PURE;
 }
 
 static constexpr uint8_t MAP_REGION_STOCK_PURE = 0u;
 static constexpr uint8_t MAP_REGION_US_PURE = 1u;
 static constexpr uint8_t MAP_REGION_KR_PURE = 2u;
-static inline bool mapRegionModeValidPure(uint8_t mode) { return mode <= 2u; }
+static constexpr uint8_t MAP_REGION_FR_PURE = 3u;
+static inline bool mapRegionModeValidPure(uint8_t mode) { return mode <= 3u; }
 static inline uint8_t mapRegionFromLegacyCountryPure(uint8_t country) {
   return country == COUNTRY_OVERRIDE_US_PURE ? MAP_REGION_US_PURE :
       country == COUNTRY_OVERRIDE_KR_PURE ? MAP_REGION_KR_PURE : MAP_REGION_STOCK_PURE;
@@ -61,7 +63,8 @@ static inline bool countryOverrideApply238Pure(uint8_t *data, uint8_t len,
   if (data[7] != countryOverride238ChecksumPure(data)) return false;
   const uint16_t source = countryOverrideRead238CountryPure(data, len);
   const uint16_t target = mode == COUNTRY_OVERRIDE_US_PURE ? 840u :
-      mode == COUNTRY_OVERRIDE_NZ_PURE ? 554u : 410u;
+      mode == COUNTRY_OVERRIDE_NZ_PURE ? 554u :
+      mode == COUNTRY_OVERRIDE_FR_PURE ? 250u : 410u;
   // Validate the three-digit wire domain, not ISO membership. Reject UNKNOWN
   // (0), SNA (1023), and values outside that domain before modifying any byte.
   if (source == 0u || source > 999u || source == target) return false;
@@ -91,7 +94,8 @@ static inline bool countryOverrideApply7ffPure(uint8_t *data, uint8_t len,
     const uint8_t low = mode == COUNTRY_OVERRIDE_US_PURE ? 0x53u :
         mode == COUNTRY_OVERRIDE_NZ_PURE ? 0x5Au : 0x52u;
     const uint8_t high = mode == COUNTRY_OVERRIDE_US_PURE ? 0x55u :
-        mode == COUNTRY_OVERRIDE_NZ_PURE ? 0x4Eu : 0x4Bu;
+        mode == COUNTRY_OVERRIDE_NZ_PURE ? 0x4Eu :
+        mode == COUNTRY_OVERRIDE_FR_PURE ? 0x46u : 0x4Bu;
     if (data[2] == low && data[3] == high) return false;
     data[2] = low;
     data[3] = high;
@@ -101,7 +105,8 @@ static inline bool countryOverrideApply7ffPure(uint8_t *data, uint8_t len,
   if (data[0] == 0x03u) {
     if (mapMode == MAP_REGION_STOCK_PURE) return false;
     const uint8_t source = data[1] & 0x0Fu;
-    const uint8_t target = mapMode == MAP_REGION_US_PURE ? 0u : 7u;
+    const uint8_t target = mapMode == MAP_REGION_US_PURE ? 0u :
+        mapMode == MAP_REGION_FR_PURE ? 1u : 7u;
     // GTW_mapRegion's DBC domain is 0..10; 11..15 are reserved/SNA.
     if (source > 10u || source == target) return false;
     data[1] = (uint8_t)((data[1] & 0xF0u) | target);

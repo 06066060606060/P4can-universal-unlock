@@ -114,7 +114,7 @@ const assertPhysicalLabels=async(profileId,variant)=>{
  assert.deepEqual(await page.locator('#homeCanCard .homeBusRole').allTextContents(),expected,variant+' Home bus roles');
  for(const selector of ['#homeCanDetails','#panelCanGpio','#panelDiag'])assert.deepEqual(await page.locator(selector+' [data-can-role]').allTextContents(),expected,variant+' '+selector+' physical roles');
 };
-const settingsPanels=['panelNag','panelVisionControl','panelBlink','panelSummon','panelR79','panelCountry','panelTlssc','panelUlc','panelPedalMap','panelContinuousAp','panelApDriveProfile','panelWireless','panelCanGpio','panelDiag','panelOta'];
+const settingsPanels=['panelNag','panelBlink','panelSummon','panelR79','panelCountry','panelTlssc','panelUlc','panelPedalMap','panelApDriveProfile','panelWireless','panelCanGpio','panelDiag','panelOta'];
 const diagnosticSections=['system','memory','wireless','ble','can1','can2','can3','recovery'];
 const settle=()=>page.evaluate(async()=>{await document.fonts.ready;await Promise.all(document.getAnimations().filter(a=>a.effect?.getComputedTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{})));await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))});
 const assertAccordion=async section=>{
@@ -320,7 +320,7 @@ await page.locator('#preheatRaw>summary').click();await page.locator('#thermalFo
 await open('panelActionsMenu');assert.equal(await page.locator('.panel.show').count(),0);await page.locator('#actionsMenuToggle').locator('..').click();await page.waitForFunction(()=>document.getElementById('actionsNavBtn').classList.contains('hiddenByProfile'));assert(preheat.enabled,'Hiding menu must preserve enabled engine');requests.length=0;await page.waitForTimeout(1800);assert(!requests.some(r=>r.path==='/api/preheat/stats'),'Hidden Actions must not poll');
 await page.locator('#actionsMenuToggle').locator('..').click();await page.waitForFunction(()=>!document.getElementById('actionsNavBtn').classList.contains('hiddenByProfile'));await page.evaluate(()=>showPage('actions'));await page.waitForFunction(()=>document.getElementById('preheatToggle').checked);assert.equal(preheat.targetC,45);
 await assertPhysicalLabels(1,'source-yl');
-const panels=['panelNag','panelNagModeH','panelBlink','panelSummon','panelR79','panelTlssc','panelUlc','panelPedalMap','panelContinuousAp','panelVisionControl','panelCountry','panelApDriveProfile','panelWireless','panelCanGpio','panelDiag','panelOta'];
+const panels=['panelNag','panelNagModeH','panelBlink','panelSummon','panelR79','panelTlssc','panelUlc','panelPedalMap','panelCountry','panelApDriveProfile','panelWireless','panelCanGpio','panelDiag','panelOta'];
 for(const theme of ['light','dark'])for(const width of [320,390,430]){
  await page.setViewportSize({width,height:1000});await page.evaluate(t=>{window.p4Theme.setMode(t);showPage('home')},theme);await page.waitForTimeout(700);assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`Home overflow ${width}/${theme}`);
  const navClipped=await page.locator('#bottomNav').evaluate(nav=>{const r=nav.getBoundingClientRect();return [...nav.querySelectorAll('.navbtn')].filter(n=>{const b=n.getBoundingClientRect();if(!b.width||!b.height)return false;const range=document.createRange();range.selectNodeContents(n);const t=range.getBoundingClientRect();return b.left<r.left-.5||b.right>r.right+.5||t.left<r.left-.5||t.right>r.right+.5}).map(n=>n.textContent)});assert.deepEqual(navClipped,[],`${width}/${theme} navigation internally clips`);

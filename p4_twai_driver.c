@@ -25,6 +25,7 @@
 #include "esp_private/esp_gpio_reserve.h"
 #include "driver/twai.h"
 #include "p4_twai_priority.h"
+#include "hardcore_summon_pure.h"
 #include "p4_twai_diag.h"
 #include "esp_timer.h"
 #include "soc/soc_caps.h"
@@ -95,6 +96,7 @@ typedef struct twai_obj_t {
     uint32_t bus_error_count;
     intr_handle_t isr_handle;
     //TX and RX
+    uint8_t park_tx_mode; // 0 normal, 1 block injections (dedicated Restore API excepted)
     QueueHandle_t tx_queue;
     QueueHandle_t rx_queue;
     int tx_msg_count;
@@ -110,6 +112,31 @@ typedef struct twai_obj_t {
 
 static twai_handle_t g_twai_objs[SOC_TWAI_CONTROLLER_NUM];
 static portMUX_TYPE g_spinlock = portMUX_INITIALIZER_UNLOCKED;
+
+// Zero denotes an ordinary FIFO entry. Nonzero generations protect Party
+// 0x370 entries from resuming after a pause. Odd generations are paused.
+typedef struct {
+    twai_hal_frame_t frame;
+    uint32_t party_370_generation;
+} p4_twai_tx_item_t;
+static DRAM_ATTR uint32_t s_party_370_generation = 2u;
+static DRAM_ATTR portMUX_TYPE s_party_370_lock = portMUX_INITIALIZER_UNLOCKED;
+
+void p4_twai_set_party_370_pause(bool paused)
+{
+    portENTER_CRITICAL(&s_party_370_lock);
+    const uint32_t generation = __atomic_load_n(&s_party_370_generation, __ATOMIC_RELAXED);
+    if (((generation & 1u) != 0u) != paused) {
+        const uint32_t next = generation + 1u;
+        __atomic_store_n(&s_party_370_generation, next ? next : 2u, __ATOMIC_RELEASE);
+    }
+    portEXIT_CRITICAL(&s_party_370_lock);
+}
+
+bool p4_twai_party_370_paused(void)
+{
+    return (__atomic_load_n(&s_party_370_generation, __ATOMIC_ACQUIRE) & 1u) != 0u;
+}
 
 // Native RX epochs belong to the controller lock. Tokens travel with queue
 // items; a dropped boundary advances observed but can never advance delivered.
@@ -206,6 +233,27 @@ static void p4_twai_load(twai_obj_t *obj, twai_hal_frame_t *frame, uint8_t sourc
     p4TwaiDiagTxLoaded(obj->controller_id, &tx);
 }
 
+static bool p4_twai_load_ordinary(twai_obj_t *obj, p4_twai_tx_item_t *item)
+{
+    if (obj->park_tx_mode != 0u) return false;
+    if (item->party_370_generation == 0u) {
+        p4_twai_load(obj, &item->frame, P4_TWAI_TX_SOURCE_UNKNOWN, NULL);
+        return true;
+    }
+
+    // Serialize the final hardware handoff against the pause transition.
+    const P4TwaiTxIdentity tx = p4_twai_tx_identity(obj, &item->frame, P4_TWAI_TX_SOURCE_UNKNOWN);
+    portENTER_CRITICAL_SAFE(&s_party_370_lock);
+    const uint32_t generation = __atomic_load_n(&s_party_370_generation, __ATOMIC_RELAXED);
+    const bool allowed = generation == item->party_370_generation && (generation & 1u) == 0u;
+    if (allowed)
+        twai_hal_set_tx_buffer_and_transmit(obj->hal, &item->frame, 0);
+    portEXIT_CRITICAL_SAFE(&s_party_370_lock);
+    if (allowed)
+        p4TwaiDiagTxLoaded(obj->controller_id, &tx);
+    return allowed;
+}
+
 static P4TwaiTxIdentity p4_twai_new_request(twai_obj_t *obj, twai_hal_frame_t *frame,
                                          const p4_twai_priority_guard_t *guard)
 {
@@ -275,11 +323,29 @@ static void p4_twai_priority_clear(twai_obj_t *obj, uint8_t reason)
     slot->requestSequence = sequence;
 }
 
+// Task context, under the controller lock: retire software backlog while RX stays running.
+// A frame already handed to hardware may finish; it is never counted twice.
+void p4_twai_set_park_tx_mode_v2(twai_handle_t handle, uint8_t mode)
+{
+    if (!handle) return;
+    mode = mode != 0u;
+    portENTER_CRITICAL(&handle->spinlock);
+    if (handle->park_tx_mode != mode) {
+        handle->park_tx_mode = mode;
+        if (handle->tx_queue) xQueueReset(handle->tx_queue);
+        p4_twai_priority_clear(handle, P4_TWAI_TX_REASON_HOLD);
+        handle->tx_msg_count = twai_hal_check_state_flags(handle->hal,
+            TWAI_HAL_STATE_FLAG_TX_BUFF_OCCUPIED) ? 1 : 0;
+    }
+    portEXIT_CRITICAL(&handle->spinlock);
+}
+
 static bool p4_twai_priority_pending(twai_obj_t *obj)
 {
     p4_twai_priority_slot_t *slot = &s_p4_priority[obj->controller_id];
     if (slot->pending) {
         uint8_t reason = p4_twai_priority_guard_reason(&slot->guard);
+        if (obj->park_tx_mode != 0u) reason = P4_TWAI_TX_REASON_HOLD;
         if (reason == P4_TWAI_TX_REASON_NONE &&
             slot->guard.source == P4_TWAI_TX_SOURCE_R79_PERIODIC &&
             (!p4_twai_periodic_ready_locked(obj) ||
@@ -444,15 +510,15 @@ static void p4_twai_dispatch_idle(twai_obj_t *p_twai_obj, BaseType_t *task_woken
             p_twai_obj->tx_msg_count++;
             goto rx_progress;
         }
-        if (p_twai_obj->tx_msg_count > 0 && p_twai_obj->tx_queue != NULL) {
-            twai_hal_frame_t frame;
+        while (p_twai_obj->tx_msg_count > 0 && p_twai_obj->tx_queue != NULL) {
+            p4_twai_tx_item_t item;
             int res = from_isr
-                ? xQueueReceiveFromISR(p_twai_obj->tx_queue, &frame, task_woken)
-                : xQueueReceive(p_twai_obj->tx_queue, &frame, 0);
+                ? xQueueReceiveFromISR(p_twai_obj->tx_queue, &item, task_woken)
+                : xQueueReceive(p_twai_obj->tx_queue, &item, 0);
             assert(res == pdTRUE);
-            (void)res;
-            p4_twai_load(p_twai_obj, &frame, P4_TWAI_TX_SOURCE_UNKNOWN, NULL);
-            goto rx_progress;
+            if (res != pdTRUE) break;
+            if (p4_twai_load_ordinary(p_twai_obj, &item)) goto rx_progress;
+            p_twai_obj->tx_msg_count--;
         }
     }
     twai_alert_handler(p_twai_obj, TWAI_ALERT_TX_IDLE, alert_req);
@@ -733,7 +799,7 @@ static esp_err_t twai_alloc_driver_obj(const twai_general_config_t *g_config, tw
         return ESP_ERR_NO_MEM;
     }
     if (g_config->tx_queue_len > 0) {
-        p_obj->tx_queue = xQueueCreateWithCaps(g_config->tx_queue_len, sizeof(twai_hal_frame_t), TWAI_MALLOC_CAPS);
+        p_obj->tx_queue = xQueueCreateWithCaps(g_config->tx_queue_len, sizeof(p4_twai_tx_item_t), TWAI_MALLOC_CAPS);
     }
     p_obj->rx_queue = xQueueCreateWithCaps(g_config->rx_queue_len, sizeof(p4_twai_rx_item_t), TWAI_MALLOC_CAPS);
     p_obj->alert_semphr = xSemaphoreCreateBinaryWithCaps(TWAI_MALLOC_CAPS);
@@ -1070,25 +1136,37 @@ esp_err_t twai_transmit_v2(twai_handle_t handle, const twai_message_t *message, 
     };
     twai_hal_format_frame(&hal_trans, &tx_frame);
 
+    p4_twai_tx_item_t item = { .frame = tx_frame };
+    const bool guard_370 = p_twai_obj->controller_id == P4_TWAI_PARTY_CONTROLLER &&
+        message->identifier == 0x370u && !message->extd && !message->rtr;
     const TickType_t started = xTaskGetTickCount();
     for (;;) {
         portENTER_CRITICAL(&handle->spinlock);
+        if (guard_370)
+            item.party_370_generation = __atomic_load_n(&s_party_370_generation, __ATOMIC_ACQUIRE);
         esp_err_t ret;
-        if (p_twai_obj->mode == TWAI_MODE_LISTEN_ONLY) {
+        if (p_twai_obj->park_tx_mode != 0u) {
+        ret = ESP_ERR_INVALID_STATE;
+    } else if (p_twai_obj->mode == TWAI_MODE_LISTEN_ONLY) {
             ret = ESP_ERR_NOT_SUPPORTED;
         } else if (p_twai_obj->state != TWAI_STATE_RUNNING ||
                    twai_hal_check_state_flags(p_twai_obj->hal, TWAI_HAL_STATE_FLAG_BUS_OFF)) {
+            ret = ESP_ERR_INVALID_STATE;
+        } else if ((item.party_370_generation & 1u) != 0u) {
             ret = ESP_ERR_INVALID_STATE;
         } else if (p4_twai_priority_pending(p_twai_obj)) {
             // Ordinary producers cannot extend the backlog ahead of R79.
             ret = ESP_ERR_TIMEOUT;
         } else if (p_twai_obj->tx_msg_count == 0) {
-            p4_twai_load(p_twai_obj, &tx_frame, P4_TWAI_TX_SOURCE_UNKNOWN, NULL);
-            p_twai_obj->tx_msg_count++;
-            ret = ESP_OK;
+            if (p4_twai_load_ordinary(p_twai_obj, &item)) {
+                p_twai_obj->tx_msg_count++;
+                ret = ESP_OK;
+            } else {
+                ret = ESP_ERR_INVALID_STATE;
+            }
         } else if (p_twai_obj->tx_queue == NULL) {
             ret = ESP_FAIL;
-        } else if (xQueueSend(p_twai_obj->tx_queue, &tx_frame, 0) == pdTRUE) {
+        } else if (xQueueSend(p_twai_obj->tx_queue, &item, 0) == pdTRUE) {
             // Queue publication and accounting are atomic with respect to both
             // ISR dispatch and priority admission (no post-enqueue handoff gap).
             p_twai_obj->tx_msg_count++;
@@ -1136,6 +1214,51 @@ esp_err_t p4_twai_transmit_mux1_now_v2(twai_handle_t handle, const twai_message_
 
     portENTER_CRITICAL(&handle->spinlock);
     esp_err_t ret;
+    if (p_twai_obj->park_tx_mode != 0u) {
+        ret = ESP_ERR_INVALID_STATE;
+    } else if (p_twai_obj->mode == TWAI_MODE_LISTEN_ONLY) {
+        ret = ESP_ERR_NOT_SUPPORTED;
+    } else if (p_twai_obj->state != TWAI_STATE_RUNNING ||
+               twai_hal_check_state_flags(p_twai_obj->hal, TWAI_HAL_STATE_FLAG_BUS_OFF)) {
+        ret = ESP_ERR_INVALID_STATE;
+    } else if (p4_twai_priority_pending(p_twai_obj) || p_twai_obj->tx_msg_count != 0 ||
+               twai_hal_check_state_flags(p_twai_obj->hal, TWAI_HAL_STATE_FLAG_TX_BUFF_OCCUPIED)) {
+        // Do not wait or consume the request: the producer must recompose from
+        // the next fresh stock frame, not retry an old payload after R79.
+        ret = ESP_ERR_TIMEOUT;
+    } else {
+        p4_twai_load(p_twai_obj, &tx_frame, P4_TWAI_TX_SOURCE_UNKNOWN, NULL);
+        p_twai_obj->tx_msg_count++;
+        ret = ESP_OK;
+    }
+    portEXIT_CRITICAL(&handle->spinlock);
+    return ret;
+}
+
+// Scoped exceptions load only onto idle hardware; never queue or retry old data.
+static esp_err_t p4_twai_transmit_idle_exception(twai_handle_t handle, const twai_message_t *message)
+{
+    twai_obj_t *p_twai_obj = handle;
+    twai_hal_frame_t tx_frame;
+    twai_frame_header_t header = {
+        .id = message->identifier,
+        .dlc = message->data_length_code,
+        .ide = message->extd,
+        .rtr = message->rtr,
+    };
+    twai_hal_trans_desc_t hal_trans = {
+        .frame = {
+            .header = &header,
+            .buffer = (uint8_t *)message->data,
+            .buffer_len = message->data_length_code,
+        },
+        .config.retry_cnt = message->ss ? 0 : -1,
+        .config.loopback = message->self,
+    };
+    twai_hal_format_frame(&hal_trans, &tx_frame);
+
+    portENTER_CRITICAL(&handle->spinlock);
+    esp_err_t ret;
     if (p_twai_obj->mode == TWAI_MODE_LISTEN_ONLY) {
         ret = ESP_ERR_NOT_SUPPORTED;
     } else if (p_twai_obj->state != TWAI_STATE_RUNNING ||
@@ -1154,6 +1277,29 @@ esp_err_t p4_twai_transmit_mux1_now_v2(twai_handle_t handle, const twai_message_
     portEXIT_CRITICAL(&handle->spinlock);
     return ret;
 }
+
+// Explicit TLSSC Restore exception to Park/Summon blocking.
+esp_err_t p4_twai_transmit_restore_now_v2(twai_handle_t handle, const twai_message_t *message)
+{
+    TWAI_CHECK(handle != NULL && message != NULL, ESP_ERR_INVALID_ARG);
+    TWAI_CHECK(message->identifier == 0x331 && !message->extd && !message->rtr &&
+               (message->data_length_code == 6 || message->data_length_code == 8) &&
+               (message->data[0] & 0x3f) == 0x1b, ESP_ERR_INVALID_ARG);
+    return p4_twai_transmit_idle_exception(handle, message);
+}
+
+
+
+// Explicit same-bus HardCore Summon exception: every other stock bit is immutable.
+esp_err_t p4_twai_transmit_hardcore_echo_now_v2(twai_handle_t handle, const twai_message_t *stock, const twai_message_t *message)
+{
+    TWAI_CHECK(handle != NULL && stock != NULL && message != NULL, ESP_ERR_INVALID_ARG);
+    TWAI_CHECK(hcEchoFramePure(stock->identifier,stock->data_length_code,stock->extd,stock->rtr,stock->data) &&
+               hcEchoFramePure(message->identifier,message->data_length_code,message->extd,message->rtr,message->data) &&
+               hcEchoPairPure(stock->data,message->data), ESP_ERR_INVALID_ARG);
+    return p4_twai_transmit_idle_exception(handle,message);
+}
+
 
 esp_err_t p4_twai_transmit_r79_v2(twai_handle_t handle, const twai_message_t *message,
                                const p4_twai_priority_guard_t *guard)
@@ -1191,7 +1337,9 @@ esp_err_t p4_twai_transmit_r79_v2(twai_handle_t handle, const twai_message_t *me
           s_p4_priority[p_twai_obj->controller_id].guard.source == P4_TWAI_TX_SOURCE_R79_PERIODIC)))
         p4_twai_rx_drain(p_twai_obj, NULL, &alert_req, false);
     esp_err_t ret;
-    if (p_twai_obj->mode == TWAI_MODE_LISTEN_ONLY) {
+    if (p_twai_obj->park_tx_mode != 0u) {
+        ret = ESP_ERR_INVALID_STATE;
+    } else if (p_twai_obj->mode == TWAI_MODE_LISTEN_ONLY) {
         ret = ESP_ERR_NOT_SUPPORTED;
     } else if (p_twai_obj->state != TWAI_STATE_RUNNING ||
                twai_hal_check_state_flags(p_twai_obj->hal, TWAI_HAL_STATE_FLAG_BUS_OFF) ||
@@ -1202,6 +1350,11 @@ esp_err_t p4_twai_transmit_r79_v2(twai_handle_t handle, const twai_message_t *me
     } else if (guard->source == P4_TWAI_TX_SOURCE_R79_PERIODIC &&
                twai_hal_get_rx_msg_count(p_twai_obj->hal) != 0) {
         ret = ESP_ERR_TIMEOUT; // Unclassified residual RX, not an obsolete cycle.
+    } else if (guard->respect_fifo_backpressure && p_twai_obj->tx_queue &&
+               uxQueueSpacesAvailable(p_twai_obj->tx_queue) == 0u) {
+        // Legacy Summon recovery: expose ordinary FIFO saturation to the
+        // caller's bounded wait, guarded queue clear and immediate retry.
+        ret = ESP_ERR_TIMEOUT;
     } else if (p4_twai_priority_pending(p_twai_obj)) {
         p4_twai_priority_slot_t *slot = &s_p4_priority[p_twai_obj->controller_id];
         if (!p4_twai_priority_guard_valid(guard)) {

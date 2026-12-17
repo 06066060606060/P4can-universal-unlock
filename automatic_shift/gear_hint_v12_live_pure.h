@@ -5,7 +5,17 @@
 // Reference fields: commaai/opendbc Model 3 vehicle/party + model3dbc SDI.
 // No swept path, road-wheel conversion, TTC, pressure or hold certification.
 namespace gearhintv12live {
+#ifndef P4CAN_SMARTSHIFT_HELD_PREARM_FIX
+// 0 = original V3.35.3 shift-control behaviour.
+// 1 = Juniper D<->R prearm fix (owner-requested default for this build; the
+//     owner validates it on a closed course). A candidate that first appears
+//     while the brake is held is tracked, but only executes after a physical
+//     release and a NEW press; one request per press is unchanged.
+#define P4CAN_SMARTSHIFT_HELD_PREARM_FIX 1
+#endif
 constexpr uint32_t kFreshMs = 300;
+constexpr uint32_t kParkRadarFreshMs = 600;
+constexpr uint16_t kParkSideThresholdCm = 30;
 constexpr uint32_t kZeroDwellMs = 500;
 constexpr uint32_t kStableMs = 200;
 enum Signal : uint8_t { Gear, Brake, Front, Rear, Speed, Steering, LeftDoors, RightDoors, Buckle, SignalCount };
@@ -14,11 +24,13 @@ struct Config {
   // source has its own switch and angle. Names remain API-compatible.
   bool requireSeatbelt=true, requireSteering=false, steeringFallback=false;
   bool parkSteeringFallback=false;
+  bool brakeBypass=false;
   // P steering needs a physical sign calibration. D/R uses relative magnitude only.
   bool parkSteeringCalibrated=false, parkSteeringLeftIsNegative=false;
   uint8_t maxSpeedKph=8, hardCutSpeedKph=10;
   uint16_t cooldownMs=200,pConfirmDeg=15,drConfirmDeg=30,obstacleDeg=30;
   uint16_t obstacleThresholdCm=60;
+  uint16_t parkSideThresholdCm=30, parkRearDeltaCm=180;
 };
 constexpr uint16_t kSignalIds[SignalCount] = {0x118,0x145,0x20E,0x22E,0x257,0x129,0x102,0x103,0x3C2};
 inline const char *signalName(uint8_t s) {
@@ -60,7 +72,13 @@ inline const char *reasonName(Reason r) {
     "DOOR_NOT_CLOSED","BUCKLE_INVALID","BUCKLE_OFF",
     "PROBE_UNAVAILABLE","PROBE_BLOCKED","PROBE_UNKNOWN","WAIT_DISTINCT_SENSOR_UPDATE",
     "WAIT_STABLE_DISTANCE","DISTANCE_RULE_CANDIDATE",
-    "EQUAL_FRONT_REAR_DISTANCE","NO_OBJECT_DETECTED","OBSTACLE_BEYOND_DISTANCE_THRESHOLD","STEERING_INVALID","WAIT_STEERING_CONFIRMATION","CANDIDATE_COOLDOWN","STEERING_REARM_REQUIRED","BRAKE_ACTION_USED","STEERING_CALIBRATION_REQUIRED","HARD_SPEED_CUT","PREARM_BRAKE_HELD","RADAR_WAIT_BRAKE","RADAR_CANDIDATE_LOST","CONFIG_INVALID"};
+    "EQUAL_FRONT_REAR_DISTANCE","NO_OBJECT_DETECTED","OBSTACLE_BEYOND_DISTANCE_THRESHOLD","STEERING_INVALID","WAIT_STEERING_CONFIRMATION",
+    // FIX(v3.35.3-diag): order now matches enum Reason. Previously
+    // SteeringRearmRequired/BrakeActionUsed/SteeringCalibrationRequired/Cooldown
+    // were printed as CANDIDATE_COOLDOWN/STEERING_REARM_REQUIRED/
+    // BRAKE_ACTION_USED/STEERING_CALIBRATION_REQUIRED (shifted by one).
+    "STEERING_REARM_REQUIRED","BRAKE_ACTION_USED","STEERING_CALIBRATION_REQUIRED","CANDIDATE_COOLDOWN","HARD_SPEED_CUT","PREARM_BRAKE_HELD","RADAR_WAIT_BRAKE","RADAR_CANDIDATE_LOST","CONFIG_INVALID"};
+  static_assert(sizeof(n)/sizeof(n[0])==static_cast<unsigned>(Reason::ConfigInvalid)+1,"reason table");
   const unsigned i=static_cast<unsigned>(r); return i<sizeof(n)/sizeof(n[0])?n[i]:"UNKNOWN";
 }
 inline int checksumPosition(uint8_t s) {
@@ -126,6 +144,7 @@ struct Inputs {
   int gear=-1,driverBrake=-1,brakeApply=-1,accelRaw=-1,speedCentiKph=0,wheelAngleDeci=0;
   int buckle=-1,occupancy=-1,leftFront=-1,leftRear=-1,rightFront=-1,rightRear=-1,trunk=-1;
   uint32_t zeroForMs=0;
+  int brakeLamp=-1;
 };
 struct Gate { bool ready=false; Reason reason=Reason::Missing; int signal=-1; };
 struct Proposal { Candidate candidate=Candidate::None; Reason reason=Reason::NoObject; const char *rule="NONE"; };
@@ -156,6 +175,7 @@ constexpr int kManualSteeringRearmDeci = 50;  // 5 degrees from center
 struct PrearmResult {
   bool ready=false, speedCut=false, sameGearIgnored=false, radarAvailable=false;
   bool radarSteeringRequired=false, radarPriority=false;
+  bool parkSteeringSample=false;  // A fresh Park angle and its brake-held baseline are available for display.
   CandidateSource source=CandidateSource::None;
   Candidate candidate=Candidate::None;
   Reason reason=Reason::Missing;
@@ -163,8 +183,77 @@ struct PrearmResult {
   uint32_t stableForMs=0, remainingMs=0, brakeEpoch=0;
   const char *rule="NONE";
 };
-inline bool freshTrack(const Track &t,uint32_t now) {
-  return t.seen&&t.valid&&t.frame.dlc==8&&now-t.frame.observedMs<kFreshMs;
+inline bool freshTrack(const Track &t,uint32_t now,uint32_t freshMs=kFreshMs) {
+  return t.seen&&t.valid&&t.frame.dlc==8&&now-t.frame.observedMs<freshMs;
+}
+
+inline int brakeLampRaw(const Track &brake, uint32_t now) {
+  return freshTrack(brake, now) ? (brake.frame.data[2] >> 5) & 1 : -1;
+}
+
+struct ParkScanEvaluation {
+  bool valid = false, near = false;
+  uint8_t measuredCount = 0;
+  int minCm = -1;
+};
+
+inline ParkScanEvaluation evaluateParkScan(const Track &track, uint32_t now,
+                                           uint16_t sideThresholdCm = kParkSideThresholdCm) {
+  ParkScanEvaluation result;
+  if (!freshTrack(track, now, kParkRadarFreshMs)) return result;
+  const Scan s = scan(track.frame);
+  if (!s.valid) return result;
+
+  result.valid = true;
+  result.near = s.near;
+  for (uint8_t i = 0; i < 6; ++i) {
+    const uint16_t cm = s.raw[i];
+    if (cm == 1 || cm == 500) continue;
+    if ((i == 0 || i == 5) && cm > sideThresholdCm) continue;
+    ++result.measuredCount;
+    if (result.minCm < 0 || result.minCm > static_cast<int>(cm)) result.minCm = cm;
+  }
+  return result;
+}
+
+inline ParkScanEvaluation evaluateParkScan(const Scan &s, uint16_t sideThresholdCm) {
+  ParkScanEvaluation result;
+  if (!s.valid) return result;
+
+  result.valid = true;
+  result.near = s.near;
+  for (uint8_t i = 0; i < 6; ++i) {
+    const uint16_t cm = s.raw[i];
+    if (cm == 1 || cm == 500) continue;  // Near and no-object have no distance.
+    if ((i == 0 || i == 5) && cm > sideThresholdCm) continue;
+    ++result.measuredCount;
+    if (result.minCm < 0 || result.minCm > static_cast<int>(cm)) result.minCm = cm;
+  }
+  return result;
+}
+
+// Park distance interpretation for the status endpoint. The execution path
+// keeps its own candidate rules and freshness checks.
+inline Proposal parkDistanceHint(const ParkScanEvaluation &front, const ParkScanEvaluation &rear,
+                                 uint16_t obstacleCm, uint16_t rearDeltaCm, bool parkSteeringFallback) {
+  if (!front.valid || !rear.valid) return {Candidate::None, Reason::ProbeUnavailable, "P_SCAN_UNAVAILABLE"};
+  const bool frontObstacle = front.near || (front.measuredCount && front.minCm <= obstacleCm);
+  const bool rearObstacle = rear.near || (rear.measuredCount && rear.minCm <= obstacleCm);
+  if (!frontObstacle && !rearObstacle) {
+    if (parkSteeringFallback) return {Candidate::None, Reason::NoObject, "P_WAIT_STEERING_CHOICE"};
+    // The source uses 500 as the open-end comparison value, never as a measurement.
+    const int frontDistance = front.measuredCount ? front.minCm : 500;
+    const int rearDistance = rear.measuredCount ? rear.minCm : 500;
+    if (rearDistance - frontDistance > rearDeltaCm)
+      return {Candidate::Reverse, Reason::CandidateReady, "P_REAR_OPEN_TO_R"};
+    return {Candidate::Forward, Reason::CandidateReady, "P_BOTH_CLEAR_TO_D"};
+  }
+  if (front.near && rear.near) return {Candidate::None, Reason::EqualDistance, "P_BOTH_NEAR"};
+  if (front.near || (!rear.near && frontObstacle && (!rearObstacle || front.minCm < rear.minCm)))
+    return {Candidate::Reverse, Reason::CandidateReady, "P_FRONT_CLOSER_TO_R"};
+  if (rear.near || (rearObstacle && (!frontObstacle || rear.minCm < front.minCm)))
+    return {Candidate::Forward, Reason::CandidateReady, "P_REAR_CLOSER_TO_D"};
+  return {Candidate::None, Reason::EqualDistance, "P_EQUAL_DISTANCE"};
 }
 inline bool hardSpeedCut(const Inputs &in,uint32_t now,uint8_t limitKph) {
   const auto &t=in.tracks[Speed];
@@ -189,7 +278,24 @@ class PrearmTracker {
     const bool same=seen_&&out.candidate==candidate_&&in.gear==gear_&&strcmp(rule_,out.rule)==0;
     if(held) {
       if(!same||!ready_) {
+#if P4CAN_SMARTSHIFT_HELD_PREARM_FIX
+        // PROPOSED FIX (OFF by default, not vehicle-validated). In D/R the
+        // driver must hold the brake to stand still, so the vehicle's
+        // reverse/forward advice normally first appears DURING a press. The
+        // original code discarded it on every tick, so it could only arm
+        // after >=100 ms of continuous release. Track its stability while
+        // held, but NEVER authorize under this press: ready_ stays false
+        // until a physical release, and execution still needs a new brake
+        // epoch (one request per press is unchanged in ExecutionEngine).
+        if(!same) {
+          reset(); seen_=true; candidate_=out.candidate; gear_=in.gear;
+          rule_=out.rule; since_=now;
+        }
+        ready_=false; out.stableForMs=now-since_;
+        out.reason=Reason::PrearmBrakeHeld; return out;
+#else
         reset(); out.reason=Reason::PrearmBrakeHeld; return out;
+#endif
       }
       out.ready=true; out.reason=Reason::CandidateReady;
       out.stableForMs=now-since_;
@@ -209,7 +315,9 @@ class PrearmTracker {
     PrearmResult out; out.wheelAngleDeci=in.wheelAngleDeci;
     if(c.maxSpeedKph>8||c.hardCutSpeedKph<1||c.hardCutSpeedKph>30||c.hardCutSpeedKph<c.maxSpeedKph||
        c.cooldownMs>10000||c.pConfirmDeg<1||c.pConfirmDeg>720||c.drConfirmDeg<1||c.drConfirmDeg>720||
-       c.obstacleDeg<1||c.obstacleDeg>720||c.obstacleThresholdCm<1||c.obstacleThresholdCm>499) {
+       c.obstacleDeg<1||c.obstacleDeg>720||c.obstacleThresholdCm<1||c.obstacleThresholdCm>499||
+       c.parkSideThresholdCm<10||c.parkSideThresholdCm>200||
+       c.parkRearDeltaCm<50||c.parkRearDeltaCm>450) {
       out.reason=Reason::ConfigInvalid; return out;
     }
     // This cheap check precedes brake, radar and steering decision work.
@@ -219,12 +327,14 @@ class PrearmTracker {
     out.remainingMs=kFreshMs;
     const auto require=[&](uint8_t signal) {
       const auto &t=in.tracks[signal];
-      if(!freshTrack(t,now)) {
+      const uint32_t signalFreshMs=(in.gear==1&&(signal==Front||signal==Rear))
+          ? kParkRadarFreshMs : kFreshMs;
+      if(!freshTrack(t,now,signalFreshMs)) {
         out.reason=!t.seen?Reason::Missing:!t.valid?t.invalidReason:
             t.frame.dlc!=8?Reason::Length:Reason::Stale;
         out.blockedSignal=signal; out.remainingMs=0; return false;
       }
-      const uint32_t remaining=kFreshMs-(now-t.frame.observedMs);
+      const uint32_t remaining=signalFreshMs-(now-t.frame.observedMs);
       if(remaining<out.remainingMs) out.remainingMs=remaining;
       return true;
     };
@@ -233,7 +343,11 @@ class PrearmTracker {
       if(!require(signal)) return out;
     if(c.requireSeatbelt&&!require(Buckle)) return out;
     if(in.gear!=1&&in.gear!=2&&in.gear!=4) {out.reason=Reason::GearInvalid;return out;}
-    if(in.driverBrake!=1&&in.driverBrake!=2) {out.reason=Reason::BrakeInvalid;return out;}
+    if(!c.brakeBypass) {
+      if(in.driverBrake!=1&&in.driverBrake!=2) {out.reason=Reason::BrakeInvalid;return out;}
+    } else if(in.driverBrake!=0&&in.driverBrake!=2) {
+      out.reason=Reason::BrakeInvalid;return out;
+    }
     if(speedRaw(in.tracks[Speed].frame.data)==4095) {out.reason=Reason::SpeedInvalid;return out;}
     const int speed=in.speedCentiKph<0?-in.speedCentiKph:in.speedCentiKph;
     if(speed>int(c.maxSpeedKph)*100) {out.reason=Reason::Moving;return out;}
@@ -263,7 +377,8 @@ class PrearmTracker {
         if((signal==Front&&in.gear==2)||(signal==Rear&&in.gear==4)) continue;
         const auto &scan=signal==Front?in.front:in.rear;
         if(!require(signal)||!scan.valid) {
-          if(!scan.valid&&freshTrack(in.tracks[signal],now)) out.reason=scan.reason;
+          const uint32_t signalFreshMs=(in.gear==1)?kParkRadarFreshMs:kFreshMs;
+          if(!scan.valid&&freshTrack(in.tracks[signal],now,signalFreshMs)) out.reason=scan.reason;
           out.blockedSignal=signal;radarReady=false;break;
         }
       }
@@ -300,7 +415,9 @@ class BrakeSteeringTracker {
     if(c.maxSpeedKph>8||c.hardCutSpeedKph<1||c.hardCutSpeedKph>30||
        c.hardCutSpeedKph<c.maxSpeedKph||c.cooldownMs>10000||c.pConfirmDeg<1||
        c.pConfirmDeg>720||c.drConfirmDeg<1||c.drConfirmDeg>720||c.obstacleDeg<1||
-       c.obstacleDeg>720||c.obstacleThresholdCm<1||c.obstacleThresholdCm>499) {
+       c.obstacleDeg>720||c.obstacleThresholdCm<1||c.obstacleThresholdCm>499||
+       c.parkSideThresholdCm<10||c.parkSideThresholdCm>200||
+       c.parkRearDeltaCm<50||c.parkRearDeltaCm>450) {
       reset(); out.reason=Reason::ConfigInvalid; return out;
     }
     if(hardSpeedCut(in,now,c.hardCutSpeedKph)) {
@@ -350,16 +467,21 @@ class BrakeSteeringTracker {
     out.stableForMs=now-since_;
     const uint32_t age=now-in.tracks[Steering].frame.observedMs;
     out.remainingMs=age<kFreshMs?kFreshMs-age:0;
+    out.parkSteeringSample=in.gear==1;
     const int magnitude=out.wheelDeltaDeci<0?-out.wheelDeltaDeci:out.wheelDeltaDeci;
+    const int absWheel=in.wheelAngleDeci<0?-in.wheelAngleDeci:in.wheelAngleDeci;
     const int threshold=10*int(in.gear==1?c.pConfirmDeg:c.drConfirmDeg);
-    if(magnitude<threshold) {out.reason=Reason::WaitWheel; return out;}
+    const bool triggered=(in.gear==1)
+        ? (magnitude>=threshold || absWheel>=threshold)
+        : (magnitude>=threshold);
+    if(!triggered) {out.reason=Reason::WaitWheel; return out;}
     if(in.gear==1&&!c.parkSteeringCalibrated) {
       used_=true; out.reason=Reason::SteeringCalibrationRequired; return out;
     }
     used_=true;
     out.ready=true; out.reason=Reason::CandidateReady;
     if(in.gear==1) {
-      const bool left=out.wheelDeltaDeci<0;
+      const bool left=(magnitude>=threshold)?(out.wheelDeltaDeci<0):(in.wheelAngleDeci<0);
       if(left!=c.parkSteeringLeftIsNegative) {
         out.candidate=Candidate::Reverse; out.rule="P_RIGHT_STEERING_TO_R";
       } else {
@@ -441,7 +563,10 @@ class RadarSteeringTracker {
 
 inline bool validSteering(const Inputs &in,uint32_t now) {
   const auto &t=in.tracks[Steering];const auto &f=t.frame;
-  return t.seen&&t.valid&&now-f.observedMs<kFreshMs&&((f.data[3]>>6)&3)==1&&((f.data[1]>>6)&3)==0;
+  if(!freshTrack(t,now)) return false;
+  const uint8_t validity=(f.data[3]>>6)&3;
+  const uint8_t status=(f.data[1]>>6)&3;
+  return validity!=3 && status!=3;
 }
 inline Gate gate(const Inputs &in,uint32_t now,const Config &config) {
   for(uint8_t s=0;s<SignalCount;++s) {
@@ -452,8 +577,12 @@ inline Gate gate(const Inputs &in,uint32_t now,const Config &config) {
     if(now-t.frame.observedMs>=kFreshMs) return {false,Reason::Stale,s};
   }
   if(in.gear!=1&&in.gear!=2&&in.gear!=4) return {false,Reason::GearInvalid,Gear};
-  if(in.driverBrake==0||in.driverBrake==3) return {false,Reason::BrakeInvalid,Brake};
-  if(in.driverBrake!=2||in.brakeApply!=1) return {false,Reason::BrakeReleased,Brake};
+  if(!config.brakeBypass) {
+    if(in.driverBrake==0||in.driverBrake==3) return {false,Reason::BrakeInvalid,Brake};
+    if(in.driverBrake!=2||in.brakeApply!=1) return {false,Reason::BrakeReleased,Brake};
+  } else if(in.driverBrake!=0&&in.driverBrake!=2) {
+    return {false,Reason::BrakeInvalid,Brake};
+  }
   if(in.accelRaw==255) return {false,Reason::AcceleratorInvalid,Gear};
   if(in.accelRaw!=0) return {false,Reason::AcceleratorPressed,Gear};
   const auto &speed=in.tracks[Speed];
@@ -486,20 +615,27 @@ inline Proposal propose(const Inputs &in,const Config &config) {
     if(objectDetected(b)) return {Candidate::None,Reason::ObstacleBeyondThreshold,"R_REAR_BEYOND_THRESHOLD"};
     return {Candidate::None,Reason::NoObject,"R_NO_REAR_OBJECT"};
   }
-  const bool fo=objectWithinThreshold(f,config.obstacleThresholdCm),
-             bo=objectWithinThreshold(b,config.obstacleThresholdCm);
-  // Both ends are valid and neither contains a threshold-sized obstacle. This
-  // includes NO_OBJECT and measured-but-far echoes. Keep the same forward bias
-  // as the original parking rule: offer D when both travel directions are open.
+  const ParkScanEvaluation pf=evaluateParkScan(f,config.parkSideThresholdCm);
+  const ParkScanEvaluation pb=evaluateParkScan(b,config.parkSideThresholdCm);
+  const bool fo=pf.near||(pf.measuredCount>0&&pf.minCm>=0&&
+                          uint16_t(pf.minCm)<=config.obstacleThresholdCm);
+  const bool bo=pb.near||(pb.measuredCount>0&&pb.minCm>=0&&
+                          uint16_t(pb.minCm)<=config.obstacleThresholdCm);
+  // Both ends are clear of threshold obstacles. A clearly deeper rear space
+  // selects R; otherwise preserve the existing forward bias.
   if(!fo&&!bo) {
     if(config.parkSteeringFallback)
       return {Candidate::None,Reason::NoObject,"P_WAIT_STEERING_CHOICE"};
+    const int frontDistance=pf.measuredCount?pf.minCm:500;
+    const int rearDistance=pb.measuredCount?pb.minCm:500;
+    if(rearDistance-frontDistance>int(config.parkRearDeltaCm))
+      return {Candidate::Reverse,Reason::CandidateReady,"P_REAR_OPEN_TO_R"};
     return {Candidate::Forward,Reason::CandidateReady,"P_BOTH_CLEAR_TO_D"};
   }
-  if(f.near&&b.near) return {Candidate::None,Reason::EqualDistance,"P_BOTH_NEAR"};
-  if(f.near||(!b.near&&fo&&(!bo||f.minCm<b.minCm)))
+  if(pf.near&&pb.near) return {Candidate::None,Reason::EqualDistance,"P_BOTH_NEAR"};
+  if(pf.near||(!pb.near&&fo&&(!bo||pf.minCm<pb.minCm)))
     return {Candidate::Reverse,Reason::CandidateReady,"P_FRONT_CLOSER_TO_R"};
-  if(b.near||(bo&&(!fo||b.minCm<f.minCm)))
+  if(pb.near||(bo&&(!fo||pb.minCm<pf.minCm)))
     return {Candidate::Forward,Reason::CandidateReady,"P_REAR_CLOSER_TO_D"};
   return {Candidate::None,Reason::EqualDistance,"P_EQUAL_DISTANCE"};
 }
@@ -531,6 +667,13 @@ struct Observer {
   Window windows[3];
   uint32_t sequence=0;
   bool decisionSpeedCut=false;
+  int8_t scrollLeft=0, scrollRight=0;
+  uint32_t scrollMs=0;
+  uint16_t scrollLeftGen=0, scrollRightGen=0;
+  bool scrollSeen=false;
+  uint8_t rightPress=1;
+  uint32_t rightPressMs=0;
+  bool rightPressSeen=false;
   void setDecisionSpeedCut(bool cut) {
     if(cut&&!decisionSpeedCut) for(auto &w:windows) w={};
     decisionSpeedCut=cut;
@@ -538,6 +681,12 @@ struct Observer {
   void reset() {
     memset(static_cast<void *>(tracks),0,sizeof(tracks));
     for(auto &w:windows) w={}; sequence=0;decisionSpeedCut=false;
+    resetScroll();
+  }
+  void resetScroll() {
+    scrollLeft=scrollRight=0; scrollMs=0;
+    scrollLeftGen=scrollRightGen=0; scrollSeen=false;
+    rightPress=1; rightPressMs=0; rightPressSeen=false;
   }
   Inputs inputs(uint8_t aux,uint32_t now,bool decodeScans=true) const {
     Inputs in;
@@ -549,6 +698,7 @@ struct Observer {
     const auto &g=in.tracks[Gear].frame; const auto &b=in.tracks[Brake].frame;
     in.gear=g.data[2]>>5; in.accelRaw=g.data[4];
     in.driverBrake=(b.data[3]>>5)&3; in.brakeApply=b.data[3]>>7;
+    in.brakeLamp=brakeLampRaw(in.tracks[Brake],now);
     in.speedCentiKph=int(speedRaw(in.tracks[Speed].frame.data))*8-4000;
     in.wheelAngleDeci=wheelDeciDeg(in.tracks[Steering].frame.data);
     const auto &sw=in.tracks[Buckle].frame;
@@ -559,8 +709,9 @@ struct Observer {
     if(in.tracks[Speed].zeroWindow) in.zeroForMs=now-in.tracks[Speed].zeroSince;
     if(!decodeScans) return in;
     in.front=scan(in.tracks[Front].frame); in.rear=scan(in.tracks[Rear].frame);
-    if(!in.tracks[Front].seen||!in.tracks[Front].valid||now-in.tracks[Front].frame.observedMs>=kFreshMs) in.front.valid=false;
-    if(!in.tracks[Rear].seen||!in.tracks[Rear].valid||now-in.tracks[Rear].frame.observedMs>=kFreshMs) in.rear.valid=false;
+    const uint32_t radarFreshMs=(in.gear==1)?kParkRadarFreshMs:kFreshMs;
+    if(!in.tracks[Front].seen||!in.tracks[Front].valid||now-in.tracks[Front].frame.observedMs>=radarFreshMs) in.front.valid=false;
+    if(!in.tracks[Rear].seen||!in.tracks[Rear].valid||now-in.tracks[Rear].frame.observedMs>=radarFreshMs) in.rear.valid=false;
     return in;
   }
   void updateWindows(uint32_t now) {
@@ -591,6 +742,19 @@ struct Observer {
   void observe(uint8_t bus,uint32_t id,uint8_t dlc,bool extended,bool remote,const uint8_t *data,uint32_t now) {
     const int s=signalIndex(id);
     if(bus>2||s<0||extended||remote||dlc>8||(dlc&&!data)||(s<=Rear&&bus!=1)) return;
+    if(id==0x3C2&&dlc==8&&(data[0]&3)==1) {
+      const auto sign6=[](uint8_t v)->int8_t {
+        v=static_cast<uint8_t>(v&0x3F);
+        return (v&0x20)?static_cast<int8_t>(v-64):static_cast<int8_t>(v);
+      };
+      const int8_t left=sign6(data[2]), right=sign6(data[3]);
+      if(!scrollSeen||left!=scrollLeft) { if(scrollLeftGen!=UINT16_MAX) ++scrollLeftGen; }
+      if(!scrollSeen||right!=scrollRight) { if(scrollRightGen!=UINT16_MAX) ++scrollRightGen; }
+      scrollLeft=left; scrollRight=right; scrollMs=now; scrollSeen=true;
+      rightPress=static_cast<uint8_t>((data[1]>>4)&3);
+      rightPressMs=now; rightPressSeen=true;
+      return;
+    }
     if(s==Buckle&&dlc&&((data[0]&3)!=0)) return; // MUX1 never refreshes MUX0.
     Track &t=tracks[bus][s];
     gearhintv12::Frame f;
@@ -625,7 +789,9 @@ struct Observer {
     if(config.maxSpeedKph>8||config.cooldownMs>10000||config.pConfirmDeg<1||config.pConfirmDeg>720||
         config.drConfirmDeg<1||config.drConfirmDeg>720||config.obstacleDeg<1||config.obstacleDeg>720||
         config.obstacleThresholdCm<1||config.obstacleThresholdCm>499||config.hardCutSpeedKph<1||
-        config.hardCutSpeedKph>30||config.hardCutSpeedKph<config.maxSpeedKph) {
+        config.hardCutSpeedKph>30||config.hardCutSpeedKph<config.maxSpeedKph||
+        config.parkSideThresholdCm<10||config.parkSideThresholdCm>200||
+        config.parkRearDeltaCm<50||config.parkRearDeltaCm>450) {
       out.reason=Reason::ConfigInvalid;return out;
     }
     if(aux>2||!receiverAvailable) {out.reason=Reason::ReceiverUnavailable;return out;}
@@ -663,11 +829,15 @@ struct Observer {
       if(!w.baselineValid||delta<out.confirmationDeci) {out.reason=Reason::WaitWheel;return out;}
     }
     out.candidate=current.candidate;out.reason=Reason::CandidateReady;
-    uint32_t oldest=0;
+    uint32_t remainingMin=kFreshMs;
     for(uint8_t s=0;s<SignalCount;++s) if(required(s,in.gear,config)) {
-      const uint32_t age=now-in.tracks[s].frame.observedMs;if(age>oldest)oldest=age;
+      const uint32_t signalFreshMs=(in.gear==1&&(s==Front||s==Rear))
+          ? kParkRadarFreshMs : kFreshMs;
+      const uint32_t age=now-in.tracks[s].frame.observedMs;
+      const uint32_t remaining=age<signalFreshMs?signalFreshMs-age:0;
+      if(remaining<remainingMin) remainingMin=remaining;
     }
-    out.remainingMs=kFreshMs-oldest;return out;
+    out.remainingMs=remainingMin;return out;
   }
 };
 } // namespace gearhintv12live

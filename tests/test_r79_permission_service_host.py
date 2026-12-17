@@ -10,6 +10,8 @@ pre=r'''
 #include <cstdint>
 #include <initializer_list>
 #include "r79_fixed_policy_pure.h"
+static bool parkBlocked=false;static bool p4CanParkBlocksR79(){return parkBlocked;}
+static void p4CanObserveParkSummon(bool){}
 #include "runtime_gate_pure.h"
 #include "summon_state_pure.h"
 static int stateMux=0,r79LabMux=0,mutex=1,*canTxBarrierMutex=&mutex;
@@ -38,7 +40,7 @@ int xSemaphoreTake(int*,unsigned wait){++takes;lastWait=wait;if(!available)retur
 void xSemaphoreGive(int*){assert(locked);locked=false;}
 static uint8_t gearRaw=TESLA_GEAR_D;static uint32_t gearMs=1000;static bool gearValid=true;
 bool r79FreshGearRawLocked(uint32_t now,uint8_t& out){out=gearRaw;return gearValid&&(uint32_t)(now-gearMs)<=1000;}
-SummonGearDecisionPure summonFreshGearDecisionLocked(uint32_t now){return {gearValid&&(uint32_t)(now-gearMs)<=1000,false,SUMMON_GEAR_118,gearMs};}
+SummonGearDecisionPure r79FreshGearDecisionLocked(uint32_t now){return {gearValid&&(uint32_t)(now-gearMs)<=1000,false,SUMMON_GEAR_118,gearMs};}
 uint8_t summonPriorityStateLocked(uint32_t now){uint8_t raw;return summonTxPriorityStatePure(r79FreshGearRawLocked(now,raw),gearRaw,false,false);}
 void refreshSummonDerivedStateLocked(uint32_t,bool held){assert(held&&locked&&depth);++refreshes;}
 void r79FixedTick(){++fullTicks;}
@@ -128,6 +130,12 @@ int main(){
  assert(r79RetryEligible(nowMs));
  r79ApGateConfig.enabled=false;nowMs=UINT32_MAX-100;lastDASStatusMillis=gearMs=nowMs;
  assert(r79RetryEligible(nowMs));nowMs=10;assert(r79RetryEligible(nowMs));
+ // Master blocks native permission and retry reservations for Park and AP.
+ for(uint8_t gear:{TESLA_GEAR_P,TESLA_GEAR_D}){
+  gearRaw=gear;gearMs=lastDASStatusMillis=nowMs;dasAutopilotState4=3;parkBlocked=true;r79ApGateObserveLocked(nowMs);
+  p4_twai_priority_guard_t blocked{};assert(!r79NativeApAllowed&&!r79RetryEligible(nowMs)&&!r79RetryGuardCapture(blocked,nowMs));
+ }
+ parkBlocked=false;
  // Valid timestamp rollover and disabled opt-in gate.
  r79ApGateConfig.enabled=true;
  nowMs=UINT32_MAX-100;lastDASStatusMillis=nowMs;dasAutopilotState4=0;r79ApGateObserveLocked(nowMs);
@@ -152,6 +160,7 @@ app=ns['app'].split('int main(){')[0]
 old='static bool r79FastReactiveGateOpen(uint8_t*){return gate && !canTxAdministrativeHold && twaiReady;}\nstatic void r79PriorityLimitDeadline(p4_twai_priority_guard_t&){}'
 assert old in app
 permission=r'''
+static bool hcEchoOwns(uint8_t){return false;}
 static bool r79PostApOffHold=false;
 static R79ApGateConfigPure r79ApGateConfig={true,R79_AP_GATE_BLOCK_PURE,2};
 static R79ApGateSessionPure r79ApGateSession{};
@@ -164,9 +173,9 @@ static bool r79NativeRetryAllowed=false;
 [[maybe_unused]] static constexpr uint32_t SUMMON_GEAR_FRESH_MS=1000;
 static uint32_t gearMs=1000;static uint8_t gearRaw=TESLA_GEAR_D;
 static bool gearValid=true;
-static SummonGearDecisionPure summonFreshGearDecisionLocked(uint32_t now){return {gearValid&&(uint32_t)(now-gearMs)<=1000,false,SUMMON_GEAR_118,gearMs};}
-static bool r79FreshGearRawLocked(uint32_t now,uint8_t&raw){raw=gearRaw;return summonFreshGearDecisionLocked(now).valid;}
-static uint8_t summonPriorityStateLocked(uint32_t now){return summonTxPriorityStatePure(summonFreshGearDecisionLocked(now).valid,gearRaw,false,false);}
+static SummonGearDecisionPure r79FreshGearDecisionLocked(uint32_t now){return {gearValid&&(uint32_t)(now-gearMs)<=1000,false,SUMMON_GEAR_118,gearMs};}
+static bool r79FreshGearRawLocked(uint32_t now,uint8_t&raw){raw=gearRaw;return r79FreshGearDecisionLocked(now).valid;}
+static uint8_t summonPriorityStateLocked(uint32_t now){return summonTxPriorityStatePure(r79FreshGearDecisionLocked(now).valid,gearRaw,false,false);}
 '''
 permission+='\n'.join(fn(sig) for sig in ('static bool r79ApDasFreshLocked(', 'static R79ApGateDecisionPure r79ApGateDecisionLocked(', 'static void r79NativeApPermissionPublishLocked(', 'static void r79ApGateObserveLocked(', 'static void r79PriorityLimitDeadline(', 'static bool r79FastReactiveGateOpen(uint8_t *diagnosticReason)'))
 if extra[0] in s:
@@ -231,6 +240,12 @@ int main(){
   if(scenario==3){gearRaw=TESLA_GEAR_N;r79ApGateObserveLocked(nowMs);gearRaw=TESLA_GEAR_D;r79ApGateObserveLocked(nowMs);}
   finish(&d);assert(h.n==1&&d.tx_msg_count==0&&"invalid AP-only retry must not load");
  }
+ // A master change revokes queued work even when AP control is bypassed.
+ init(&d,&h,&q,&r,0);p4CanHandles[0]=&d;nowMs=50000;lastDASStatusMillis=nowMs;
+ r79ApGateConfig.enabled=false;dasAutopilotState4=0;gearRaw=TESLA_GEAR_P;gearMs=nowMs;r79ApGateObserveLocked(nowMs);
+ assert(p4CanSendB(&normal,0)==ESP_OK);assert(r79ApGateTransmitOnce(&old,0,r79ApGateGeneration)==ESP_OK);
+ parkBlocked=true;__atomic_add_fetch(&r79ApGateGeneration,1u,__ATOMIC_ACQ_REL);
+ assert(!r79FastReactiveGateOpen(nullptr));finish(&d);assert(h.n==1);
  puts("PASS: real NON_AP gate/publication -> admission -> native IRQ; latest pending, renewal, expiry, revocation and hard deadline");
 }
 '''

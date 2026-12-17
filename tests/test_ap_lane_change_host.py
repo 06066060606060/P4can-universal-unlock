@@ -12,6 +12,7 @@ fn=s[a:i]
 source='''
 #include <cassert>
 #include "auto_blinker_pure.h"
+#include "runtime_gate_pure.h"
 constexpr uint8_t STALK_IDLE=0,STALK_DOWN_1=6,STALK_UP_1=2,TURN_SIGNAL_STALKLESS=2;
 constexpr uint32_t BLINKA_STALKLESS_PRESS_MS=300,BLINKA_STALKLESS_RELEASE_MS=200,BLINKA_PULSE_MS=300;
 uint8_t oneShotTurn=0,oneShotSource=0,activeTurn=0,activeTurnSignalVariant=1;
@@ -19,6 +20,16 @@ bool oneShotDirect=false;uint32_t oneShotReleaseAt=0,oneShotUntil=0;
 uint8_t dirToTurn(uint8_t dir){return dir==1?6:dir==2?2:0;}
 '''+fn+'''
 int main(){
+ for(uint8_t state=0;state<32;++state){
+  assert(nagLaneChangeObservePure(false,3,true,state)==(state==9||state==10));
+  assert(!nagLaneChangeObservePure(true,5,true,state));
+  assert(!nagLaneChangeObservePure(true,6,true,state));
+ }
+ assert(nagLaneChangeObservePure(true,3,false,0));
+ assert(nagLaneChangeObservePure(true,3,true,31));
+ assert(nagLaneChangeObservePure(true,15,true,8));
+ assert(!nagLaneChangeObservePure(true,3,true,8));
+ assert(!nagLaneChangeObservePure(true,5,false,0));
  BlinkerTxRequestStatePure q={};
  for(uint8_t dir=1;dir<=2;dir++){
   assert(blinkerTxArmPure(q,dir,BLINKER_TX_SOURCE_S3XY_AP_PURE,dir,100));
@@ -41,4 +52,4 @@ with tempfile.TemporaryDirectory() as tmp:
  p=Path(tmp)/'test.cpp';p.write_text(source);exe=Path(tmp)/'test'
  subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(root),str(p),'-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True)
-print('PASS: AP left/right raw values, single consumption, legacy encoding, normal Auto/S3XY values, expiry and physical-stalk priority')
+print('PASS: Nag lane-change pause plus AP left/right raw values, single consumption, legacy encoding, normal Auto/S3XY values, expiry and physical-stalk priority')

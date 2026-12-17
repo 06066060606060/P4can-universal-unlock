@@ -14,6 +14,8 @@ prelude=r'''
 #include <initializer_list>
 #include "driver/twai.h"
 #include "p4_twai_priority.h"
+static uint8_t summonPriorityStateSnapshot(uint32_t){return 0u;}
+static bool summonPriorityAllowsR79QueueClearPure(uint8_t){return false;}
 #include "p4_twai_diag.h"
 #include "r79_timing_capture_pure.h"
 #include "r79_fixed_policy_pure.h"
@@ -30,7 +32,6 @@ static volatile uint32_t r79ApGateGeneration=8;
 static volatile uint32_t r79Mode1PostMux2Generation=12;
 static int activeVehicleProfile=1,activeVehicleTopology=1,canTxBarrierState=0;
 constexpr uint8_t CAN_TX_FRESH_BOTH=3;
-constexpr uint32_t VISION_CONTROL_FRESH_MS_PURE=250;
 static bool fresh=true,nonSummon=true;
 static uint32_t nowMs=1000;
 uint32_t millis(){return nowMs;}
@@ -43,7 +44,7 @@ uint32_t p4CanReadinessMask(){return 15;}
 static uint32_t generationValue=8;static int driverCalls=0,rejections=0;
 static int priorityCalls=0; static p4_twai_priority_guard_t lastGuard{};
 static int lastError=0,lastWait=0;static uint8_t lastPayload=0;
-constexpr int pdTRUE=1,VISION_CONTROL_CHASSIS_PURE=0;
+constexpr int pdTRUE=1;
 #define pdMS_TO_TICKS(ms) (ms)
 static bool locked=false;static unsigned yields=0;static int timeouts=0;static bool cancelOnYield=false,releaseOnYield=false;
 static unsigned releaseYield=1,yieldAdvance=1;
@@ -63,9 +64,11 @@ bool r79RetryGuardCapture(p4_twai_priority_guard_t&,uint32_t now,const uint32_t*
 static bool ulcSnoozeApplyFinal(uint8_t*, uint32_t&){return false;}
 static void ulcSnoozeRecordFinal(bool,uint32_t,esp_err_t){}
 static unsigned composeAdvance=0;
+static inline bool p4CanParkTxBlocked(){return false;}
+static inline bool p4CanParkBlocksR79(){return false;}
+static inline void p4CanSetParkTxSettings(bool){}
+static inline void p4CanObserveParkSummon(bool){}
 bool r79DmsApplyFinal(uint8_t*d){nowMs+=composeAdvance;d[7]=0x99;return true;}
-bool visionControlApplyFinal(uint8_t*,int){return false;}
-void visionControlRecordTx(bool,int,bool){}
 uint32_t canTxCancellationGenerationSnapshot(const volatile uint32_t*g){return *g;}
 esp_err_t p4CanSendB(const twai_message_t*f,TickType_t wait,uint8_t=0){driverCalls++;lastWait=wait;lastPayload=f->data[7];assert(locked);if(timeouts>0){--timeouts;return ESP_ERR_TIMEOUT;}return ESP_OK;}
 esp_err_t p4CanSendMux1B(const twai_message_t*f){return p4CanSendB(f,0);}
@@ -154,7 +157,7 @@ int main(){
  available=true;fresh=false;rejections=0;
  assert(mux1DisplayTransmit(&f,8,3,false)==ESP_ERR_INVALID_STATE);assert(rejections==1&&driverCalls==0);
  fresh=true;rejections=0;
- assert(mux1DisplayTransmit(&f,8,3,true,0)==ESP_ERR_INVALID_STATE);assert(rejections==1&&driverCalls==0);
+ assert(mux1DisplayTransmit(&f,8,3,false)==ESP_ERR_INVALID_STATE);assert(rejections==1&&driverCalls==0);
  f.data[0]=0;canTxAdministrativeHold=true;rejections=0;
  assert(tlsscTransmitGuarded(&f,8)==ESP_ERR_INVALID_STATE);assert(rejections==1&&driverCalls==0);
  canTxAdministrativeHold=false;available=false;rejections=0;
@@ -223,6 +226,9 @@ POLICY=r'''
 #include "r79_fixed_policy_pure.h"
 #define portENTER_CRITICAL(x) ((void)(x))
 #define portEXIT_CRITICAL(x) ((void)(x))
+static bool hardcoreOwned=false;
+static uint8_t p4CanBusB(){return 1u;}
+static bool hcEchoOwns(uint8_t){return hardcoreOwned;}
 static int stateMux=0;
 static bool canTxAdministrativeHold=false,twaiReady=true,gateSummoning=false;
 static bool r79PostApOffHold=false;
@@ -234,12 +240,23 @@ static R79ApGateDecisionPure apDecision={true,R79_AP_GATE_BYPASS_PURE,0};
 static uint32_t nowMs=1000;
 uint32_t millis(){return nowMs;}
 bool dasStateApActivePure(bool valid,uint8_t state){return valid&&state>=3&&state<=6;}
-R79ApGateDecisionPure r79ApGateDecisionLocked(uint32_t){return apDecision;}
+R79ApGateDecisionPure r79ApGateDecisionLocked(uint32_t now){if(r79ApGateConfig.blockTxInPark)return {false,R79_AP_GATE_DISABLED_PURE,0};(void)now;return apDecision;}
 '''
 POLICY_MAIN=r'''
 int main(){
  uint8_t why=255;
+ // The master wins over AP bypass/delay, fresh/stale DAS and Summon/manual.
+ for(bool control:{false,true})for(bool summon:{false,true})for(bool manual:{false,true})for(uint8_t ap:{0,3,4,5,6}){
+  r79ApGateConfig={control,R79_AP_GATE_DELAY_PURE,2,true,true};
+  gateSummoning=summon;r79ManualSuppression.active=manual;dasAutopilotStateValid=true;dasAutopilotState4=ap;
+  R79ApGateSessionPure session={true,0,true};
+  for(bool fresh:{false,true}){auto d=r79ApGateDecisionPure(r79ApGateConfig,session,10000,fresh,ap!=0);auto baseline=r79ApGateConfig;baseline.blockTxInPark=false;auto normal=r79ApGateDecisionPure(baseline,session,10000,fresh,ap!=0);assert(d.allowed==normal.allowed&&d.reason==normal.reason);}
+  assert(!r79FastReactiveGateOpen(&why)&&why==p4_r79_timing::POLICY_GATE);
+ }
+ r79ApGateConfig={false,0,2};gateSummoning=false;r79ManualSuppression.active=false;dasAutopilotStateValid=false;dasAutopilotState4=0;
+
  assert(r79FastReactiveGateOpen(&why)&&why==p4_r79_timing::NONE);
+ hardcoreOwned=true;assert(!r79FastReactiveGateOpen(&why)&&why==p4_r79_timing::ADMIN_HOLD);hardcoreOwned=false;
  canTxAdministrativeHold=true;assert(!r79FastReactiveGateOpen(&why)&&why==p4_r79_timing::ADMIN_HOLD);
  canTxAdministrativeHold=false;twaiReady=false;assert(!r79FastReactiveGateOpen(&why)&&why==p4_r79_timing::TRANSPORT_NOT_READY);twaiReady=true;
  r79ManualSuppression.active=true;r79ManualSuppression.gearRaw=TESLA_GEAR_D;
@@ -272,9 +289,14 @@ static volatile uint32_t r79ApGateGeneration=1;
 static volatile bool countryOverrideR79AuthorizationOpen=true;
 static bool dasAutopilotStateValid=true,gateSummoning=false,permit=false;
 static uint8_t dasAutopilotState4=0;
-constexpr uint8_t TESLA_GEAR_INVALID=0;
+constexpr uint8_t TESLA_GEAR_INVALID=0,TESLA_GEAR_P=1;
+static bool r79PostApOffHold=false;
 struct Manual{};static Manual r79ManualSuppression;
-struct Config{bool allowManualDriving;};static Config r79ApGateConfig{};
+static uint8_t p4CanBusB(){return 1u;}
+static bool hcEchoOwns(uint8_t){return false;}
+static inline bool p4CanParkBlocksR79(){return false;}
+static inline void p4CanObserveParkSummon(bool){}
+struct Config{bool allowManualDriving;bool blockTxInPark=false;};static Config r79ApGateConfig{};
 struct Decision{bool txEnabled;};
 bool r79FreshGearRawLocked(uint32_t,uint8_t&){return true;}
 bool dasStateApActivePure(bool,uint8_t){return false;}
@@ -302,7 +324,6 @@ print('PASS: manual authorization revocation invalidates admitted R79 generation
 settings_functions='\n'.join(source_block(source,s) for s in (
  'static bool countryOverrideApplySelection(',
  'static bool countryOverrideSetLabEnabledWithBarrier(',
- 'static bool visionControlApplySettings(',
  'static bool featureBoolPersist(',
  'static bool driverMonitoringControlApply(',
  'static bool isaSuppressionControlApply(',
@@ -317,22 +338,23 @@ bool canMaintenanceActive(){return maintenance;}
 static bool nvsOk=true;static unsigned nvsCalls=0;static std::function<void()> onNvs;
 static void io(){++nvsCalls;if(onNvs)onNvs();}
 #define P4_CAN_DIAG_NVS_WRITE(tag,expr) (expr)
+#include <cstring>
+static uint32_t savedApctl=0;
 struct Preferences {
  bool begin(const char*,bool){io();return nvsOk;}void end(){io();}
  size_t putUShort(const char*,uint16_t){io();return nvsOk?2u:0u;}
  size_t putBool(const char*,bool){io();return nvsOk?1u:0u;}
- size_t putUInt(const char*,uint32_t){io();return nvsOk?4u:0u;}
+ size_t putUInt(const char*k,uint32_t v){io();if(nvsOk&&strcmp(k,"apctl")==0)savedApctl=v;return nvsOk?4u:0u;}
 };
 static int countryOverrideMux,lab3f8Mux,r79LabMux,driverMonitoringControlMux,isaSuppressionControlMux;
-static uint8_t countryOverrideMode=0,countryOverrideMapMode=0,visionControlBus=0;
-static unsigned countryOverrideCancelGeneration=1,lab3f8Generation=1,visionControlGeneration=1,isaSuppressionGeneration=1;
+static uint8_t countryOverrideMode=0,countryOverrideMapMode=0;
+static unsigned countryOverrideCancelGeneration=1,lab3f8Generation=1,isaSuppressionGeneration=1;
 static bool labMenuEnabled=false,summonHeartbeatOverrideEnabled=false;
-static bool visionControlRequestDisabledState=false,driverMonitoringDisableEnabled=false,isaSuppressionEnabled=false;
+static bool driverMonitoringDisableEnabled=false,isaSuppressionEnabled=false;
 bool countryOverrideModeValidPure(uint8_t x){return x<10;}bool mapRegionModeValidPure(uint8_t x){return x<10;}
 bool featureCfgPersistLab(bool){io();return nvsOk;}
 static unsigned cancellations=0;
 void mux1CancelPendingLocked(){assert(locked);++cancellations;}
-bool visionControlSupported(){return true;}bool visionControlBusSupported(uint8_t b){return b<2;}
 static int r79ApGateSession,r79FixedQuietState;
 [[maybe_unused]] static bool r79RetryApOnly=false;
 [[maybe_unused]] static uint32_t r79RetryApGeneration=0;
@@ -348,20 +370,22 @@ int main(){
    assert(r79ApGateTransmitOnce(&msg,0,generationValue)==ESP_OK);};
  assert(countryOverrideApplySelection(1,2));assert(countryOverrideMode==1&&countryOverrideMapMode==2);
  assert(countryOverrideSetLabEnabledWithBarrier(true,true));assert(labMenuEnabled);
- assert(visionControlApplySettings(true,0));assert(visionControlRequestDisabledState);
  assert(driverMonitoringControlApply(true));assert(driverMonitoringDisableEnabled);
  assert(isaSuppressionControlApply(true));assert(isaSuppressionEnabled);
  ApConfig ap={true,1,5,true};assert(r79ApControlApply(ap));assert(r79ApGateConfig.enabled&&r79ApGateConfig.delaySeconds==5);
  assert(driverCalls>int(oldCalls)&&!locked&&rejections==0);
+ // Master changes invalidate pending immediate/periodic/retry generations.
+ onNvs=nullptr;auto masterGen=r79ApGateGeneration;auto quietGen=r79Mode1PostMux2Generation;
+ r79RetryPending=true;ap.blockTxInPark=true;assert(r79ApControlApply(ap));
+ assert(r79ApGateConfig.blockTxInPark&&(savedApctl&16u)&&!r79RetryPending&&r79ApGateGeneration!=masterGen&&r79Mode1PostMux2Generation!=quietGen);
  // A failed durable save leaves current published settings and generations.
  nvsOk=false;unsigned gen=r79ApGateGeneration;
  assert(!countryOverrideApplySelection(2,3));assert(countryOverrideMode==1);
  assert(!countryOverrideSetLabEnabledWithBarrier(false,true));assert(labMenuEnabled);
- assert(!visionControlApplySettings(false,0));assert(visionControlRequestDisabledState);
  assert(!driverMonitoringControlApply(false));assert(driverMonitoringDisableEnabled);
  assert(!isaSuppressionControlApply(false));assert(isaSuppressionEnabled);
  ap.enabled=false;assert(!r79ApControlApply(ap));assert(r79ApGateConfig.enabled&&r79ApGateGeneration==gen&&!locked);
- puts("PASS: seven production settings writers keep R79 admission available during NVS; failure leaves live state");
+ puts("PASS: production settings writers keep R79 admission available during NVS; failure leaves live state");
 }
 """
 with tempfile.TemporaryDirectory() as td:

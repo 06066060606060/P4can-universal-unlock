@@ -30,6 +30,19 @@ static inline bool dasStateManualPure(bool valid, uint8_t state4) {
   return state4 == 0 || state4 == 1 || state4 == 2 || state4 == 8 || state4 == 9 || state4 == 14;
 }
 
+// A partial DAS_status update can confirm that AP ended, but cannot
+// confirm the end of a manoeuvre while Autosteer is still active.
+static inline bool nagLaneChangeObservePure(bool wasInProgress, uint8_t apState,
+                                            bool alcValid, uint8_t alcState) {
+  if (!dasStateAutosteerPure(true, apState)) {
+    const bool modeKnown = dasStateApActivePure(true, apState) ||
+                           dasStateManualPure(true, apState);
+    return !modeKnown && wasInProgress;
+  }
+  if (!alcValid || alcState == 31u) return wasInProgress;
+  return alcState == 9u || alcState == 10u;
+}
+
 enum NagSkipReasonPure : uint8_t {
   NAG_SKIP_NONE = 0,
   NAG_SKIP_DISABLED = 1,
@@ -41,7 +54,8 @@ enum NagSkipReasonPure : uint8_t {
   NAG_SKIP_AP_INACTIVE = 7,
   NAG_SKIP_DECISION = 8,
   NAG_SKIP_STOPPED = 9,
-  NAG_SKIP_SPEED_STALE = 10
+  NAG_SKIP_SPEED_STALE = 10,
+  NAG_SKIP_LANE_CHANGE = 11
 };
 
 static inline NagSkipReasonPure nagEligibilityReasonPure(

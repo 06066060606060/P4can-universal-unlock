@@ -54,6 +54,42 @@ static void centerSteering(Fixture &f,PrearmTracker &pre,const Config &c,const P
   f.wheel=requestedWheel;
 }
 int main(){
+  {
+    Fixture f;
+    const Track &front = f.o.tracks[1][Front];
+    CHECK(!evaluateParkScan(front, f.now).valid);
+    f.now = UINT32_MAX - 100;
+    f.front[0] = 31;
+    f.front[1] = 499;
+    f.front[2] = 1;
+    f.front[5] = 30;
+    f.step();
+    auto reading = evaluateParkScan(front, front.frame.observedMs + 599);
+    CHECK(reading.valid && reading.near && reading.measuredCount == 2 && reading.minCm == 30);
+    auto strict = evaluateParkScan(front, f.now, 29);
+    CHECK(strict.valid && strict.near && strict.measuredCount == 1 && strict.minCm == 499);
+    auto wide = evaluateParkScan(front, f.now, 31);
+    CHECK(wide.valid && wide.measuredCount == 3 && wide.minCm == 30);
+    CHECK(!evaluateParkScan(front, front.frame.observedMs + 600).valid);
+    for (auto &value : f.front) value = 500;
+    f.step();
+    reading = evaluateParkScan(front, f.now);
+    CHECK(reading.valid && !reading.near && reading.measuredCount == 0 && reading.minCm == -1);
+    f.front[2] = 511;
+    f.step();
+    CHECK(!evaluateParkScan(front, f.now).valid);
+  }
+  {
+    ParkScanEvaluation front, rear;
+    CHECK(parkDistanceHint(front,rear,60,180,false).candidate==Candidate::None);
+    front.valid=rear.valid=true;
+    front.minCm=320; front.measuredCount=1;
+    CHECK(parkDistanceHint(front,rear,60,180,false).candidate==Candidate::Forward);
+    CHECK(parkDistanceHint(front,rear,60,179,false).candidate==Candidate::Reverse);
+    CHECK(parkDistanceHint(front,rear,60,179,true).candidate==Candidate::None);
+    front.near=rear.near=true;
+    CHECK(parkDistanceHint(front,rear,60,180,false).reason==Reason::EqualDistance);
+  }
   {Fixture f;CHECK(f.result().reason==Reason::Missing);f.run();CHECK(f.result().candidate==Candidate::Forward);
    CHECK(strcmp(f.result().rule,"P_REAR_CLOSER_TO_D")==0);
    CHECK(f.result(true).candidate==Candidate::Forward);

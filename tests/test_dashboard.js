@@ -70,14 +70,14 @@ Promise.resolve().then(()=>{
   dashboardPollMs:500,pollLast:{},Date,activeDiagSection:'',window:{__refreshFeatures:()=>calls.push('refreshFeatures')},
   activeDiagBody:()=>pollContext.activeDiagSection?{dataset:{diagSection:pollContext.activeDiagSection}}:null,
  };
- for(const name of ['fetchNag','fetchBlink','fetchSum','fetchR79','fetchR79ApControl','fetchSys','fetchS3','fetchContinuousAp','fetchVisionControlLab','fetchCountryOverrideLab','fetchNagHumanLab','fetchPedalMap','fetchLab','fetchResearchCapture','fetchSettingsSnapshot','fetchHeartbeat','fetchDriverMonitoringControl','fetchIsaSuppressionControl','fetchHomeSnapshot','fetchPreheat'])pollContext[name]=()=>{calls.push(name)};
+ for(const name of ['fetchNag','fetchBlink','fetchSum','fetchR79','fetchR79ApControl','fetchSummonVersion','fetchSummonTest','fetchSys','fetchS3','fetchCountryOverrideLab','fetchNagHumanLab','fetchPedalMap','fetchLab','fetchResearchCapture','fetchSettingsSnapshot','fetchHeartbeat','fetchDriverMonitoringControl','fetchIsaSuppressionControl','fetchHomeSnapshot','fetchPreheat'])pollContext[name]=()=>{calls.push(name)};
  vm.createContext(pollContext);
  vm.runInContext(main.slice(main.indexOf('function activePanelId'),main.indexOf('function forcePoll')),pollContext);
  pollContext.pollTick(true);
  assert(!calls.some(name=>['fetchNag','fetchBlink','fetchSum','fetchR79','fetchSys','fetchS3'].includes(name)),'Settings root must not poll hidden detail content');
  assert(calls.includes('fetchDriverMonitoringControl')&&calls.includes('fetchIsaSuppressionControl')&&calls.includes('refreshFeatures'),'Visible inline Settings controls refresh their saved state');
  pollContext.document.querySelector=q=>q==='.panel.show'?detail:null;calls.length=0;pollContext.pollTick(true);
- assert.deepEqual(calls,['fetchR79','fetchR79ApControl'],'Only the visible R79 detail polls');
+ assert.deepEqual(calls,['fetchR79','fetchR79ApControl','fetchCountryOverrideLab'],'Only the visible R79 detail polls');
  detail.id='panelWireless';calls.length=0;pollContext.pollTick(true);
  assert.deepEqual(calls,['fetchS3'],'Switching details stops old requests');
  detail.id='panelDiag';pollContext.activeDiagSection='';

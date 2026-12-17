@@ -57,7 +57,7 @@ const html=source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'');
    assert.deepEqual(actual.style,expected.style,label+' computed styles must match 3.29.1: '+JSON.stringify({differences:styleDiff,current:actual,reference:expected,context:comparisonContext}));
    for(const key of ['x','width','height'])assert(Math.abs(actual.rect[key]-expected.rect[key])<.8,label+' '+key+': '+actual.rect[key]+' vs '+expected.rect[key]);
   };
-  const detailHeaders=['panelNag','panelNagModeH','panelVisionControl','panelBlink','panelSummon','panelR79','panelCountry','panelTlssc','panelUlc','panelPedalMap','panelContinuousAp','panelApDriveProfile','panelWireless','panelDiag','panelOta'];
+  const detailHeaders=['panelNag','panelNagModeH','panelBlink','panelSummon','panelR79','panelCountry','panelTlssc','panelUlc','panelPedalMap','panelApDriveProfile','panelWireless','panelDiag','panelOta'];
   const headerMetrics=id=>[...document.querySelectorAll('#'+id+' .panelin>.paneltop,#'+id+' .panelin>.panelHero,#'+id+' .panelin>.panelSub')].slice(0,3).map(e=>{
    const r=e.getBoundingClientRect(),style=getComputedStyle(e);
    return {tag:e.tagName,classes:e.className,text:e.textContent.trim(),style:Object.fromEntries(['display','fontFamily','fontSize','fontWeight','lineHeight','color','paddingTop','paddingRight','paddingBottom','paddingLeft','marginTop','marginBottom'].map(k=>[k,style[k]])),rect:{x:r.x,width:r.width,height:r.height}};
@@ -103,7 +103,7 @@ const html=source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'');
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
    });
   };
-  const settingsPanels=['panelNag','panelVisionControl','panelBlink','panelSummon','panelR79','panelCountry','panelTlssc','panelUlc','panelPedalMap','panelContinuousAp','panelApDriveProfile','panelWireless','panelCanGpio','panelDiag','panelOta'];
+  const settingsPanels=['panelNag','panelBlink','panelSummon','panelR79','panelCountry','panelTlssc','panelUlc','panelPedalMap','panelApDriveProfile','panelWireless','panelCanGpio','panelDiag','panelOta'];
   const diagnosticSections=['system','memory','wireless','ble','can1','can2','can3','recovery'];
   const activateDiag=async section=>{
    await activate('panelDiag');

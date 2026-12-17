@@ -12,6 +12,16 @@ static constexpr uint8_t CAN_TX_FRESH_PARTY = 0x01;
 static constexpr uint8_t CAN_TX_FRESH_VH = 0x02;
 static constexpr uint8_t CAN_TX_FRESH_BOTH = CAN_TX_FRESH_PARTY | CAN_TX_FRESH_VH;
 
+// TLSSC anti-restart replays only the chassis/VH 0x331 frame. Keep the
+// replay engine's VH-only barrier and short startup priority window aligned
+// with the implementation imported from P4can-unlock-more.
+static constexpr bool FEIFAN_EAP_NR_VH_ONLY_BARRIER = true;
+static constexpr uint8_t FEIFAN_EAP_NR_TX_MASK =
+    FEIFAN_EAP_NR_VH_ONLY_BARRIER ? CAN_TX_FRESH_VH : CAN_TX_FRESH_BOTH;
+static constexpr bool FEIFAN_EAP_NR_PRIORITY_HOLD = true;
+static constexpr uint32_t FEIFAN_EAP_NR_PRIORITY_HOLD_MS = 5000u;
+static volatile bool eapNrPriorityHold = false;
+
 struct CanTxBarrierState {
   uint32_t epoch;
   uint8_t freshMask;
@@ -138,6 +148,9 @@ static volatile bool dasAutoLaneChangeStateValid = false;
 // v3.3 top-level feature switches loaded before CAN/BLE runtime starts.
 static volatile bool labMenuEnabled = false;
 static volatile bool doorOpenCancelEnabled = false;
+// Latest real 0x229 gear-stalk action. SmartShift and other TX producers use
+// this shared timestamp to yield briefly to a driver's manual shift.
+static volatile uint32_t gearStalkActionMs = 0;
 static portMUX_TYPE driverMonitoringControlMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool driverMonitoringDisableEnabled = false;
 static portMUX_TYPE isaSuppressionControlMux = portMUX_INITIALIZER_UNLOCKED;

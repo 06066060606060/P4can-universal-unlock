@@ -2,6 +2,8 @@
 param(
     [string]$ArduinoCli = 'arduino-cli',
     [string]$OutputRoot = '',
+    [ValidateSet('postv3', 'prev3')]
+    [string[]]$Variants = @('postv3', 'prev3'),
     [switch]$DryRun
 )
 
@@ -16,8 +18,8 @@ if ($sketchFiles.Count -ne 1) {
 }
 $cli = (Get-Command $ArduinoCli -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-if (!(Test-Path -LiteralPath (Join-Path $sketch 'zh-CN/dashboard_source.zh-CN.html') -PathType Leaf)) {
-    throw 'Missing zh-CN/dashboard_source.zh-CN.html'
+foreach ($html in @('dashboard_source.html', 'zh-CN/dashboard_source.zh-CN.html', 'zh-TW/dashboard_source.zh-TW.html')) {
+    if (!(Test-Path -LiteralPath (Join-Path $sketch $html) -PathType Leaf)) { throw "Missing $html" }
 }
 $output = [System.IO.Path]::GetFullPath($OutputRoot)
 $finalBuild = Join-Path $sketch 'Final-Build'
@@ -28,28 +30,21 @@ $options = 'FlashSize=32M,PartitionScheme=app3M_fat9M_16MB,PSRAM=enabled,USBMode
 $failed = @()
 
 # Keep all compiler work directories and exported binaries isolated.
-foreach ($configuration in @(
-    @{ Variant = 'postv3'; Chinese = $false },
-    @{ Variant = 'prev3'; Chinese = $false },
-    @{ Variant = 'postv3'; Chinese = $true },
-    @{ Variant = 'prev3'; Chinese = $true }
-)) {
-    $variant = $configuration.Variant
-    $languageSuffix = if ($configuration.Chinese) { '.zh-CN' } else { '' }
-    $buildId = "$variant$languageSuffix"
+foreach ($variant in $Variants) {
+    $buildId = $variant
     $destination = Join-Path $output $buildId
     $buildPath = Join-Path $destination 'build'
     $artifacts = Join-Path $destination 'firmware'
     $log = Join-Path $destination 'compile.log'
     $fqbn = "esp32:esp32:esp32p4:ChipVariant=$variant,$options"
     $revision = $revisions[$variant]
-    $releaseName = "$firmwareName$languageSuffix"
+    $releaseName = $firmwareName
     $compileSketch = $sketch
-    if ($configuration.Chinese -and !$DryRun) {
-        $prepared = & $python (Join-Path $sketch 'tools/prepare_chinese_build.py') --project $sketch --destination (Join-Path $destination 'work') --output-root $output
+    if (!$DryRun) {
+        $prepared = & $python (Join-Path $sketch 'tools/prepare_dashboard_build.py') --project $sketch --destination (Join-Path $destination 'work') --output-root $output
         if ($LASTEXITCODE -ne 0) {
             $failed += $buildId
-            Write-Host "FAILED: $buildId preparing Chinese dashboard" -ForegroundColor Red
+            Write-Host "FAILED: $buildId preparing multilingual dashboards" -ForegroundColor Red
             continue
         }
         $compileSketch = [string]($prepared | Select-Object -Last 1)
@@ -63,7 +58,7 @@ foreach ($configuration in @(
     Write-Host "Final OTA: $(Join-Path $finalBuild "$releaseName.OTA.$revision.bin")"
     Write-Host "Final fullflash: $(Join-Path $finalBuild "$releaseName.FULLFLASH.$revision.merged.bin")"
     if ($DryRun) {
-        if ($configuration.Chinese) { Write-Host 'Plan: copy sketch into isolated work folder, embed zh-CN dashboard, compile that copy.' }
+        Write-Host 'Plan: copy sketch into isolated work folder, regenerate EN + zh-CN + zh-TW gzip headers, compile that copy.'
         Write-Host ('Command: "{0}" {1}' -f $cli, (($cliArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '))
         continue
     }
@@ -117,7 +112,7 @@ if ($failed.Count -gt 0) {
 }
 if ($DryRun) { Write-Host "`nDry run complete. No compilation was started." }
 else {
-    Write-Host "`nAll four variants compiled successfully. Final binaries: $finalBuild"
+    Write-Host "`nAll requested revisions compiled successfully (English + Simplified Chinese + Traditional Chinese in each firmware). Final binaries: $finalBuild"
     # Delete only the explicitly named project build_variants directory.
     # A custom OutputRoot may contain unrelated files and is retained.
     $cleanupTarget = [System.IO.Path]::GetFullPath((Join-Path $sketch 'build_variants')).TrimEnd('\', '/')

@@ -1,8 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-// Diagnostic isolation: YL's extra physical CAN2 has no application TX route.
-// Retain RX while suppressing ACK/error-frame participation on that bus only.
+// YL CHASSIS retains RX without ACK/error-frame participation.
 static inline bool p4CanReceiveOnlyPure(bool yl, uint8_t physicalBus, bool usbPassive) {
   return usbPassive || (yl && physicalBus == 1u);
 }

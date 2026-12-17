@@ -97,6 +97,7 @@ bool r79Hw3Apply(bool){++hw3Calls;return true;}
 String r79StatsToJson(){return "fixed-mode1";}
 void setCanTxAdministrativeHold(bool on){holds+=on?1:0;}
 void canTxCancellationGenerationAdvance(uint32_t*g){++*g;}
+void p4CanSetParkTxSettings(bool){}
 '''
 scenarios=r'''
 int main(){
@@ -105,8 +106,10 @@ int main(){
  for(unsigned retired=0;retired<256;++retired){
   blob[2]=retired;r79CfgLoad();assert(r79CfgReadOk);
   assert(r79Bit18Policy==1&&r79Mode1TxWaitMode==0&&!r79Mode1ReinjectEnabled&&r79Mode1DelayMs==300);
-  assert(r79Hw3Enabled&&r79ApGateConfig.enabled&&r79ApGateConfig.delaySeconds==3);
+  assert(r79Hw3Enabled&&r79ApGateConfig.enabled&&r79ApGateConfig.delaySeconds==3&&!r79ApGateConfig.blockTxInPark);
  }
+ legacy["apctl"]=(3u<<8)|8u;r79CfgLoad();assert(!r79ApGateConfig.blockTxInPark&&!r79ApGateConfig.enabled&&r79ApGateConfig.delaySeconds==3);
+ legacy["apctl"]=(3u<<8)|16u|32u;r79CfgLoad();assert(r79ApGateConfig.blockTxInPark);
  // Legacy scalar mode keys are ignored without losing existing Mode1 fields.
  blobFound=false;legacy={{"mode",2},{"m2re",1},{"m2delay",900},{"bit18",1},{"m1wait",0},{"m1re",1},{"m1delay",123}};
  r79CfgLoad();assert(r79Mode1TxWaitMode==0&&r79Mode1ReinjectEnabled&&r79Mode1DelayMs==123&&r79Bit18Policy==1);

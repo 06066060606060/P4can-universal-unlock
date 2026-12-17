@@ -24,7 +24,7 @@
 #endif
 
 // These identities are physical and never change with the vehicle profile.
-enum P4CanBus : uint8_t { P4_BODY = 0, P4_CHASSIS = 1, P4_PARTY = 2, P4_CAN_COUNT = 3 };
+enum P4CanBus : uint8_t { P4_BODY = 0, P4_CHASSIS = 1, P4_PARTY = P4_TWAI_PARTY_CONTROLLER, P4_CAN_COUNT = 3 };
 static int p4CanTxPins[] = {CAN_BODY_TX, CAN_CHASSIS_TX, CAN_PARTY_TX};
 static int p4CanRxPins[] = {CAN_BODY_RX, CAN_CHASSIS_RX, CAN_PARTY_RX};
 static bool p4CanGpioValid = true;
@@ -37,6 +37,30 @@ static inline const char *p4CanRoleName(uint8_t bus) {
 static twai_handle_t p4CanHandles[P4_CAN_COUNT] = {};
 // Owned by each bus RX task; retain the latest dequeued MUX1 origin for retries.
 static p4_twai_rx_metadata_t p4CanMux1Origin[P4_CAN_COUNT] = {};
+// Latest valid real gear is latched until another valid P/R/N/D observation.
+// No timeout can silently re-enable TX after a known Park observation.
+#include "hardcore_summon_pure.h"
+static bool p4ParkTxEnabled=false, p4ParkGear=false, p4ParkSummoning=false;
+static uint32_t hcEchoSettings=0x100u; // OFF, CHASSIS selected.
+static uint32_t hcEchoConfigSnapshot(){return __atomic_load_n(&hcEchoSettings,__ATOMIC_ACQUIRE);}
+static bool hcEchoBusSelected(uint8_t bus){const uint32_t mask=hcEchoConfigSnapshot()>>8;return (bus==P4_CHASSIS&&(mask&1u))||(bus==P4_PARTY&&(mask&2u));}
+static bool hcEchoOwns(uint8_t bus){return hcEchoBusSelected(bus)&&hcEchoStatePure(hcEchoConfigSnapshot(),__atomic_load_n(&p4ParkGear,__ATOMIC_ACQUIRE),__atomic_load_n(&p4ParkSummoning,__ATOMIC_ACQUIRE));}
+static bool hcEchoYlChassisEnabled(){return activeProfileIsYl()&&(hcEchoConfigSnapshot()&3u)&&hcEchoBusSelected(P4_CHASSIS);}
+static volatile uint8_t p4ParkTxMode=0u;
+static bool p4CanParkTxBlocked(){return __atomic_load_n(&p4ParkTxMode,__ATOMIC_ACQUIRE)!=0u;}
+static bool p4CanParkBlocksR79(){return p4CanParkTxBlocked();}
+static void p4CanPublishParkTxPolicy(){
+  const uint8_t mode=p4ParkTxEnabled&&(__atomic_load_n(&p4ParkGear,__ATOMIC_ACQUIRE)||__atomic_load_n(&p4ParkSummoning,__ATOMIC_ACQUIRE))?1u:0u;
+  __atomic_store_n(&p4ParkTxMode,mode,__ATOMIC_RELEASE);
+  for(uint8_t bus=0;bus<P4_CAN_COUNT;++bus)
+    if(p4CanHandles[bus])p4_twai_set_park_tx_mode_v2(p4CanHandles[bus],mode);
+}
+static void p4CanSetParkTxSettings(bool enabled){
+  p4ParkTxEnabled=enabled;p4CanPublishParkTxPolicy();
+}
+static void p4CanObserveParkGear(bool parked){__atomic_store_n(&p4ParkGear,parked,__ATOMIC_RELEASE);p4CanPublishParkTxPolicy();}
+static void p4CanObserveParkSummon(bool summoning){__atomic_store_n(&p4ParkSummoning,summoning,__ATOMIC_RELEASE);p4CanPublishParkTxPolicy();}
+
 static volatile bool p4CanOnline[P4_CAN_COUNT] = {};
 static volatile uint8_t p4CanState[P4_CAN_COUNT] = {};
 static volatile uint32_t p4CanRxCount[P4_CAN_COUNT] = {};
@@ -50,6 +74,14 @@ static volatile int32_t p4CanInitError[P4_CAN_COUNT] = {ESP_ERR_INVALID_STATE, E
 static volatile int32_t p4CanLastRxResult[P4_CAN_COUNT] = {ESP_ERR_INVALID_STATE, ESP_ERR_INVALID_STATE, ESP_ERR_INVALID_STATE};
 static volatile uint32_t p4CanRxPolls[P4_CAN_COUNT] = {};
 static volatile bool p4CanPassive[P4_CAN_COUNT] = {};
+static constexpr uint8_t P4_CAN_TX_SOURCE_TLSSC_RESTORE=0xf1u;
+static constexpr uint8_t P4_CAN_TX_SOURCE_TLSSC_ANTI_RESTART=0xf2u;
+static bool p4CanAntiRestartParkBypass(const twai_message_t *f, uint8_t source){
+  return source==P4_CAN_TX_SOURCE_TLSSC_ANTI_RESTART && !activeProfileIsYl() && f &&
+      !f->extd && !f->rtr && f->identifier==0x331u &&
+      (f->data_length_code==6u || f->data_length_code==8u) &&
+      (f->data[0]&0x3fu)==0x1bu;
+}
 static volatile uint32_t p4CanTec[P4_CAN_COUNT] = {}, p4CanRec[P4_CAN_COUNT] = {};
 static volatile uint32_t p4CanTxQueued[P4_CAN_COUNT] = {}, p4CanRxQueued[P4_CAN_COUNT] = {};
 static volatile uint32_t p4CanBusErrors[P4_CAN_COUNT] = {}, p4CanArbLost[P4_CAN_COUNT] = {};
@@ -112,7 +144,7 @@ static uint32_t p4CanConfiguredBitrate(uint8_t bus) {
 static bool p4CanInstall(uint8_t bus, bool passive, uint32_t txQueueLength = 32) {
   if (bus >= P4_CAN_COUNT || p4CanHandles[bus]) return false;
   if (!p4CanGpioValid) { p4CanInitError[bus] = ESP_ERR_INVALID_STATE; return false; }
-  const bool effectivePassive = p4CanReceiveOnlyPure(activeProfileIsYl(), bus, passive);
+  const bool effectivePassive = p4CanReceiveOnlyPure(activeProfileIsYl(), bus, passive)&&!(hcEchoYlChassisEnabled()&&bus==P4_CHASSIS&&!passive);
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT_V2(
       bus, (gpio_num_t)p4CanTxPins[bus], (gpio_num_t)p4CanRxPins[bus],
       effectivePassive ? TWAI_MODE_LISTEN_ONLY : TWAI_MODE_NORMAL);
@@ -126,6 +158,7 @@ static bool p4CanInstall(uint8_t bus, bool passive, uint32_t txQueueLength = 32)
   P4_CAN_DIAG_RX_CONFIG(bus, activeProfileIsYl() && bus == P4_CHASSIS);
   p4CanInitError[bus] = twai_driver_install_v2(&g, &t, &f, &p4CanHandles[bus]);
   if (p4CanInitError[bus] != ESP_OK) return false;
+  p4_twai_set_park_tx_mode_v2(p4CanHandles[bus],__atomic_load_n(&p4ParkTxMode,__ATOMIC_ACQUIRE));
   P4_CAN_DIAG_EPOCH(bus);
   p4CanInitError[bus] = twai_start_v2(p4CanHandles[bus]);
   if (p4CanInitError[bus] != ESP_OK) {
@@ -236,9 +269,15 @@ static esp_err_t p4CanReadFrame(uint8_t bus, CanFrame *out) {
 }
 static esp_err_t p4CanReadFrameA(CanFrame *out) { return p4CanReadFrame(p4CanBusA(), out); }
 static esp_err_t p4CanSendFrame(const CanFrame *in, uint8_t source = 0u) {
+  // Merge stock-derived CHASSIS controls and BODY powertrain controls; never synthetic Service Mode 0x339.
   (void)source;
   if (!in || in->can_dlc > 8 || (in->can_id & 0x20000000UL)) return ESP_ERR_INVALID_ARG;
   const uint8_t bus = in->bus == 0xff ? p4CanBusA() : in->bus;
+  const bool restore=source==P4_CAN_TX_SOURCE_TLSSC_RESTORE &&
+      bus==(activeProfileIsYl()?P4_PARTY:P4_CHASSIS) &&
+      in->can_id==0x331u && (in->can_dlc==6u||in->can_dlc==8u) && (in->data[0]&0x3fu)==0x1bu;
+  if(p4CanParkTxBlocked()&&!restore)return ESP_ERR_INVALID_STATE;
+  if(activeProfileIsYl()&&bus==P4_CHASSIS)return ESP_ERR_INVALID_STATE;
   if (bus >= P4_CAN_COUNT || !p4CanHandles[bus] || !p4CanAllRunning()) {
     if (in->can_id == 0x3FDu && in->can_dlc == 8u) {
       twai_message_t rejected = {};
@@ -265,17 +304,35 @@ static esp_err_t p4CanSendFrame(const CanFrame *in, uint8_t source = 0u) {
   if (!f.rtr) memcpy(f.data, in->data, in->can_dlc);
   const auto timingToken = P4_R79_TIMING_TX_BEGIN(bus, &f, 0);
   const auto diagToken = P4_CAN_DIAG_TX_BEGIN(bus, &f, source);
-  const esp_err_t err = twai_transmit_v2(p4CanHandles[bus], &f, 0);
+  const esp_err_t err = restore&&p4CanParkTxBlocked()
+      ? p4_twai_transmit_restore_now_v2(p4CanHandles[bus], &f)
+      : twai_transmit_v2(p4CanHandles[bus], &f, 0);
   P4_R79_TIMING_TX_END(timingToken, &f, err, true);
   P4_CAN_DIAG_TX_END(bus, diagToken, &f, err, source);
   if (err == ESP_OK) __atomic_add_fetch(&p4CanTxAccepted[bus], 1U, __ATOMIC_RELAXED);
   else __atomic_add_fetch(&p4CanTxRejected[bus], 1U, __ATOMIC_RELAXED);
   return err;
 }
+static esp_err_t p4CanSendHardcoreEcho(const CanFrame &stock,const CanFrame &out){
+  const uint8_t bus=stock.bus;
+  if(bus>=P4_CAN_COUNT||out.bus!=bus||stock.can_id!=out.can_id||stock.can_dlc!=out.can_dlc||
+     !hcEchoFramePure(stock.can_id,stock.can_dlc,false,false,stock.data)||!hcEchoPairPure(stock.data,out.data))return ESP_ERR_INVALID_ARG;
+  if(!hcEchoOwns(bus)||!p4CanHandles[bus]||!p4CanOnline[bus]||p4CanPassive[bus])return ESP_ERR_INVALID_STATE;
+  twai_message_t original={},patched={};original.identifier=patched.identifier=0x3fdu;
+  original.data_length_code=patched.data_length_code=8u;memcpy(original.data,stock.data,8u);memcpy(patched.data,out.data,8u);
+  const auto token=P4_R79_TIMING_TX_BEGIN(bus,&patched,0);
+  const esp_err_t err=p4_twai_transmit_hardcore_echo_now_v2(p4CanHandles[bus],&original,&patched);
+  P4_R79_TIMING_TX_END(token,&patched,err,true);
+  P4_CAN_DIAG_TX(bus,&patched,err,true,0u);
+  if(err==ESP_OK)__atomic_add_fetch(&p4CanTxAccepted[bus],1u,__ATOMIC_RELAXED);
+  else __atomic_add_fetch(&p4CanTxRejected[bus],1u,__ATOMIC_RELAXED);
+  return err;
+}
 static esp_err_t p4CanSendB(const twai_message_t *f, TickType_t wait = 0, uint8_t source = 0u,
     const p4_twai_priority_guard_t *priority = nullptr, bool mux1ImmediateOnly = false) {
-  (void)source;
   const uint8_t bus = p4CanBusB();
+  const bool antiRestart=p4CanAntiRestartParkBypass(f,source);
+  if(p4CanParkTxBlocked()&&!antiRestart)return ESP_ERR_INVALID_STATE;
   if (!f || f->data_length_code > 8 || f->identifier > (f->extd ? 0x1fffffffUL : 0x7ffUL)) {
     return ESP_ERR_INVALID_ARG;
   }
@@ -292,9 +349,13 @@ static esp_err_t p4CanSendB(const twai_message_t *f, TickType_t wait = 0, uint8_
   }
   const auto timingToken = P4_R79_TIMING_TX_BEGIN(bus, f, wait);
   const auto diagToken = P4_CAN_DIAG_TX_BEGIN(bus, f, source);
+  // Anti-restart uses the existing validated idle-slot exception when Park or
+  // Summon blocks the ordinary TWAI queue. Other sources retain the block.
   const esp_err_t err = priority
       ? p4_twai_transmit_r79_v2(p4CanHandles[bus], f, priority)
       : mux1ImmediateOnly ? p4_twai_transmit_mux1_now_v2(p4CanHandles[bus], f)
+      : antiRestart && p4CanParkTxBlocked()
+      ? p4_twai_transmit_restore_now_v2(p4CanHandles[bus], f)
       : twai_transmit_v2(p4CanHandles[bus], f, wait);
   P4_R79_TIMING_TX_END(timingToken, f, err, true);
   P4_CAN_DIAG_TX_END(bus, diagToken, f, err, source);

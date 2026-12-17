@@ -39,7 +39,7 @@ using esp_err_t=int;using BaseType_t=int;using UBaseType_t=unsigned;using TaskHa
 constexpr int ESP_OK=0,ESP_ERR_TIMEOUT=-1,ESP_FAIL=-2,pdPASS=1;
 constexpr unsigned TWAI_RX_DRAIN_BUDGET=64;
 constexpr int CAN_TASK_STAGE_RECEIVE=1,CAN_TASK_STAGE_PROCESS=2,CAN_TASK_STAGE_SERVICE=3,CAN_TASK_STAGE_DELAY=4;
-constexpr int CAN_RX_BUS_VH=0,CAN_TX_FRESH_VH=0,DRIVER_MONITOR_BUS_B=0,VISION_CONTROL_CHASSIS_PURE=0;
+constexpr int CAN_RX_BUS_VH=0,CAN_TX_FRESH_VH=0,DRIVER_MONITOR_BUS_B=0;
 constexpr int UI_CHASSIS_CONTROL_ID=0x293,UI_POWERTRAIN_ID=0x334,LEFTSTALK_ID=0x249,
  VCLEFT_SWITCH_ID=0x3C2,DOOR_SWITCH_ID=0x102,VISUAL_DEBUG_ID=0x3F9,DRIVER_ASSIST_ID=0x3F8,TURN_SIGNAL_STALK=1;
 struct twai_message_t{uint32_t identifier=0;bool extd=false,rtr=false;uint8_t data_length_code=8,data[8]={};};
@@ -75,7 +75,7 @@ static uint32_t epoch=1,seenEpoch=0;static bool advanceEpochOnService=false;
 uint32_t canTxEpochSnapshot(){return epoch;}
 void continuousApObserveStock(int,uint16_t,const uint8_t*,uint8_t,uint32_t observedEpoch,uint32_t){seenEpoch=observedEpoch;}
 int p4CanReceiveRaw(int,twai_message_t*f,unsigned wait=0){
- if(beforeReceive)beforeReceive(wait);receiveWaits.push_back(wait);if(receiveError)return ESP_FAIL;
+ if(beforeReceive){beforeReceive(wait);}receiveWaits.push_back(wait);if(receiveError){return ESP_FAIL;}
  if(queue.empty()&&wait&&arriveOnWait){twai_message_t next;next.identifier=0x123;queue.push_back(next);arriveOnWait=false;}
  if(queue.empty()){nowMs+=wait;return ESP_ERR_TIMEOUT;}*f=queue.front();queue.pop_front();return ESP_OK;
 }
@@ -92,8 +92,7 @@ void canUsbObserve(int,uint32_t,int,uint8_t,const uint8_t*){++processed;nowMs+=s
 bool canUsbPassive(){return passive;}
 uint8_t readMuxID(const uint8_t*d){return d[0];}
 unsigned readBitsLE(const uint8_t*,unsigned,unsigned){return 0;}
-bool r79ProcessStockFrame(const twai_message_t&,uint8_t,uint32_t){return stockClaimed;}
-void visionControlObserveStock(const twai_message_t&,uint32_t,bool,uint32_t){++stockObserved;}
+bool r79ProcessStockFrame(const twai_message_t&,uint8_t mux,uint32_t){if(mux==1)++stockObserved;return stockClaimed;}
 void p4CanR79InputDone(){++inputDone;if(!passive)assert(stockObserved>=inputDone);}
 void refreshSummonState(){++blockingRefreshes;}
 bool r79ServiceStateRefreshTry(){++refreshes;return refreshAvailable;}
@@ -101,10 +100,11 @@ void r79TransportSliceTick(bool allowPeriodic){if(checkInputDone)assert(inputDon
 void r79TransportTick(){r79TransportSliceTick(true);}
 void driverWindowLabServiceTick(){++ordinaryServices;}
 void preheatRuntimeTick(){++ordinaryServices;}
+void chinaRestoreService(){++ordinaryServices;}
 void canTaskNativeA(void*){}void canTaskTwai(void*){}
 int xTaskCreatePinnedToCore(void(*)(void*),const char*n,unsigned,void*,unsigned p,TaskHandle_t*h,unsigned c){tasks.push_back({n,p,c});*h=(void*)1;return pdPASS;}
 '''
-noops = '''canTaskDiagnosticsEnterStagePure visionControlCacheStock
+noops = '''canTaskDiagnosticsEnterStagePure
 canTaskDiagnosticsPulsePure canTaskDiagnosticsFinishLoopPure canRxObserve preheatRuntimeIngestPhysical canTxMarkFresh
 bootCaptureObserveVhFrame researchCaptureObserveVh driverMonitorCaptureObserve
 uiAutoLaneChangeObserveAndInjectCanB handlePedalMap334OnCanB handle249OnCanB
@@ -118,6 +118,12 @@ for name in ('activeProfilePedalMapSupported', 'activeProfileTsl9InputSupported'
              'activeProfileTsl9InputOnBodyCanA', 'activeCanBIsChassis',
              'activeProfileAdvancedEapSupported', 'injectUlcSnooze3fdMux1'):
     code += f'template<typename... T> bool {name}(T...){{return false;}}\n'
+# Keep unrelated decoder callbacks at the scheduler boundary as features evolve.
+for name in ('gearHintDisplayObserveRaw', 'summonTestObserve',
+             'lightingObserve', 'chinaRestoreEcho', 'eapNrObserve331',
+             'dcasObserve', 'isaSuppressParty39B'):
+    code += f'template<typename... T> void {name}(T...){{}}\n'
+code += 'template<typename... T> bool hcEchoObserve(T...){return false;}\n'
 code += (prefix + '\nstruct RuntimeScheduler{\n' + initialization +
          '\nvoid run(){\n' + rx_service + scheduler_tail + '\n}};\n' +
          'RuntimeScheduler scheduler;\nvoid productionRxAndService(){scheduler.run();}\n' + startup)
@@ -208,8 +214,8 @@ int main(){
  // including rejected/passive input, and never for malformed or other MUXes.
  reset(0);checkInputDone=true;stockClaimed=false;
  for(unsigned i=0;i<7;++i){twai_message_t f;f.identifier=0x3FD;f.data[0]=1;
-  if(i==1)f.extd=true;if(i==2)f.rtr=true;if(i==3)f.data_length_code=7;
-  if(i==4)f.data[0]=2;if(i==5)f.identifier=0x123;if(i==6)f.data_length_code=9;
+  if(i==1){f.extd=true;}if(i==2){f.rtr=true;}if(i==3){f.data_length_code=7;}
+  if(i==4){f.data[0]=2;}if(i==5){f.identifier=0x123;}if(i==6){f.data_length_code=9;}
   queue.push_back(f);}
  productionRxAndService();assert(inputDone==1&&stockObserved==1);
  reset(0);passive=checkInputDone=true;next.identifier=0x3FD;next.data[0]=1;queue.push_back(next);
@@ -249,7 +255,7 @@ int main(){
 # together with the production extra-controller drain. Hardware/decoders are
 # deterministic fakes; no generated replacement of task ordering is used.
 party_start = source.index('    P4_CAN_DIAG_SERVICE(p4CanBusA());', source.index('static void canTaskNativeA('))
-party_end = source.index('    // ── STATUS CHECK / RECOVERY', party_start)
+party_end = source.rfind('\n', party_start, source.index('STATUS CHECK / RECOVERY', party_start)) + 1
 party_iteration = source[party_start:party_end]
 extra_start = source.index('static void p4CanDrainExtra()')
 extra_end = source.index('static void p4CanServiceNativeStatus(', extra_start)
@@ -280,9 +286,9 @@ bool activeProfileIsYl(){return yl;}bool canUsbPassive(){return passive;}
 int p4CanBusA(){return 0;}int p4CanBusExtra(){return 2;}
 void P4_CAN_DIAG_SERVICE(int bus){events.push_back(bus==0?10:20);}
 int p4CanReadFrame(int,CanFrame*f){++extraReads;if(extraError)return ESP_FAIL;
- if(extraQueue.empty())return ESP_ERR_TIMEOUT;*f=extraQueue.front();extraQueue.pop_front();return ESP_OK;}
+ if(extraQueue.empty()){return ESP_ERR_TIMEOUT;}*f=extraQueue.front();extraQueue.pop_front();return ESP_OK;}
 int p4CanReadFrameA(CanFrame*f){++partyReads;if(partyError)return ESP_FAIL;
- if(partyQueue.empty())return ESP_ERR_TIMEOUT;*f=partyQueue.front();partyQueue.pop_front();return ESP_OK;}
+ if(partyQueue.empty()){return ESP_ERR_TIMEOUT;}*f=partyQueue.front();partyQueue.pop_front();return ESP_OK;}
 void canUsbObserve(int bus,uint32_t,int,uint8_t,const uint8_t*){events.push_back(bus==0?11:21);nowMs+=bus==0?partyStepMs:extraStepMs;}
 static uint32_t epoch=1,seenEpoch=0;static bool advanceEpochOnService=false;
 uint32_t canTxEpochSnapshot(){return epoch;}
@@ -298,12 +304,18 @@ for name in '''canTaskDiagnosticsEnterStagePure canARxDiagnosticsCompleteLoopPur
 canRxObserve preheatRuntimeIngestPhysical canTxMarkFresh continuousApObserveStock
 bootCaptureObservePartyFrame researchCaptureObserveParty researchCaptureObserve driverMonitorCaptureObserve
 uiAutoLaneChangeObserveAndInjectCanA countryOverrideObserve7ffCanA countryOverrideObserve238CanA
-visionControlObserveBody nagProcessNativeAFrame evaluateAutoBlinker nagProcessTsl9NativeA
+nagProcessNativeAFrame evaluateAutoBlinker nagProcessTsl9NativeA
 handlePedalMap334OnCanA handle249OnCanA handle3C2OnCanA tsl9InputObserveCanA handle102LaneChangeCancel
 tsl9InputServiceCanA'''.split():
     party_code += f'template<typename... T> void {name}(T...){{}}\n'
 for name in ('nagTsl9Body39BSelected','activeProfilePedalMapSupported','activeProfileTsl9InputOnBodyCanA'):
     party_code += f'bool {name}(){{return false;}}\n'
+# Keep unrelated decoder callbacks at the scheduler boundary as features evolve.
+for name in ('gearHintDisplayObserveRaw', 'summonTestObserve',
+             'lightingObserve', 'chinaRestoreEcho', 'eapNrObserve331',
+             'dcasObserve', 'isaSuppressParty39B'):
+    party_code += f'template<typename... T> void {name}(T...){{}}\n'
+party_code += 'template<typename... T> bool hcEchoObserve(T...){return false;}\n'
 party_code += source[extra_start:extra_end] + '\nvoid iteration(){\n' + party_iteration + '\n}\n'
 party_code += r'''
 void reset(bool profile,unsigned n=100,unsigned step=0){yl=profile;nowMs=1000;extraStepMs=step;partyStepMs=0;

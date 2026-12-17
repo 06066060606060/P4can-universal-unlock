@@ -28,6 +28,9 @@ enum { ESP_OK=0,ESP_FAIL=-1,ESP_ERR_INVALID_ARG=2,ESP_ERR_INVALID_STATE=3,ESP_ER
  TWAI_ALERT_TX_SUCCESS=1,TWAI_ALERT_TX_FAILED=2,TWAI_ALERT_TX_IDLE=4,
  TWAI_ALERT_RX_DATA=32,TWAI_ALERT_RX_QUEUE_FULL=64,TWAI_ALERT_RX_FIFO_OVERRUN=128,TWAI_FRAME_MAX_LEN=8,ESP_ERR_INVALID_SIZE=9,SOC_TWAI_CONTROLLER_NUM=3 };
 #define DRAM_ATTR
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define P4_TWAI_PARTY_CONTROLLER 2
 #define TWAI_CHECK(c,r) do { if(!(c)) return r; } while(0)
 typedef struct { uint32_t identifier; uint8_t data_length_code; uint8_t data[8]; bool extd,rtr,ss,self,dlc_non_comp; } twai_message_t;
 typedef struct { uint32_t id; uint8_t dlc; bool ide,rtr; } twai_frame_header_t;
@@ -37,7 +40,7 @@ typedef struct { struct { twai_frame_header_t *header; uint8_t *buffer; unsigned
 typedef struct { unsigned flags; twai_hal_frame_t sent[64]; unsigned n; void *dev; twai_hal_frame_t fifo[16]; unsigned rxN,rxReads,readsAtR79Load; bool overrun; } twai_hal_context_t;
 typedef struct { twai_hal_frame_t f[16]; unsigned n,cap; uint32_t tokens[16]; unsigned char extras[16][40]; bool rx; } Queue;
 typedef struct twai_obj_t { int controller_id; twai_hal_context_t *hal; Queue *tx_queue,*rx_queue;
- int tx_msg_count,rx_msg_count,state,mode,spinlock; unsigned tx_failed_count,bus_error_count,arb_lost_count,rx_missed_count,rx_overrun_count; void *alert_semphr,*isr_handle; } twai_obj_t;
+ uint8_t park_tx_mode; int tx_msg_count,rx_msg_count,state,mode,spinlock; unsigned tx_failed_count,bus_error_count,arb_lost_count,rx_missed_count,rx_overrun_count; void *alert_semphr,*isr_handle; } twai_obj_t;
 typedef twai_obj_t *twai_handle_t;
 static unsigned lockDepth, nowMs, ticks, diagDepth;
 static unsigned taskSignals,isrSignals,isrYields,rxDataAlerts,rxFullAlerts,rxOverrunAlerts;
@@ -50,18 +53,21 @@ static void (*timerHook)(void);
 static void (*queueSendHook)(void);
 #define portENTER_CRITICAL(p) do { (void)(p); assert(lockDepth==0); ++lockDepth; } while(0)
 #define portEXIT_CRITICAL(p) do { (void)(p); assert(lockDepth==1); --lockDepth; } while(0)
+#define portENTER_CRITICAL_SAFE(p) do { (void)(p); assert(lockDepth==1); ++lockDepth; } while(0)
+#define portEXIT_CRITICAL_SAFE(p) do { (void)(p); assert(lockDepth==2); --lockDepth; } while(0)
 static TickType_t xTaskGetTickCount(void) { return ticks; }
 static void vTaskDelay(TickType_t t) { assert(!lockDepth); ticks+=t; nowMs+=t; if(delayHook) delayHook(); }
 int64_t esp_timer_get_time(void) { if(timerHook){void (*hook)(void)=timerHook;timerHook=NULL;hook();}return (int64_t)nowMs*1000+fineUs; }
+static unsigned uxQueueSpacesAvailable(Queue*q){assert(lockDepth==1);return q->cap-q->n;}
 static int xQueueSend(Queue *q,const void *f,TickType_t wait) {
  assert(lockDepth==1 && wait==0); if(q->n==q->cap)return 0; q->f[q->n]=*(const twai_hal_frame_t*)f;
- if(q->rx)memcpy(&q->tokens[q->n],(const char*)f+sizeof(twai_hal_frame_t),sizeof(uint32_t));
+ memcpy(&q->tokens[q->n],(const char*)f+sizeof(twai_hal_frame_t),sizeof(uint32_t));
  if(q->rx)memcpy(q->extras[q->n],(const char*)f+sizeof(twai_hal_frame_t),rxExtraBytes);
  ++q->n;if(q->rx && queueSendHook){void (*hook)(void)=queueSendHook;queueSendHook=NULL;hook();}return 1;
 }
 static int xQueueReceive(Queue *q,void *f,TickType_t wait) {
  (void)wait;if(!q->n)return 0; *(twai_hal_frame_t*)f=q->f[0];
- if(q->rx)memcpy((char*)f+sizeof(twai_hal_frame_t),&q->tokens[0],sizeof(uint32_t));
+ memcpy((char*)f+sizeof(twai_hal_frame_t),&q->tokens[0],sizeof(uint32_t));
  if(q->rx)memcpy((char*)f+sizeof(twai_hal_frame_t),q->extras[0],rxExtraBytes);
  memmove(q->extras,q->extras+1,(q->n-1)*sizeof(q->extras[0]));
  memmove(q->f,q->f+1,--q->n*sizeof(q->f[0]));memmove(q->tokens,q->tokens+1,q->n*sizeof(q->tokens[0]));return 1;
@@ -109,7 +115,7 @@ if 'expected_retry_generation' not in header:
 fixture += header[header.index('typedef struct '):header.index('// Zero-wait')]
 new_api = 'esp_err_t p4_twai_transmit_r79_v2(' in source
 if new_api:
-    start = source.index('// Native RX epochs') if '// Native RX epochs' in source else source.index('// P4 R79 priority state')
+    start = source.index('// Zero denotes an ordinary FIFO entry.')
     end = source.index('/* -------------------- Sleep Retention', start)
     fixture += ('#define P4_BOUNDARY_FIXTURE 1\n' if '// Native RX epochs' in source else '') + source[start:end]
 if 'p4_twai_boundary_observe(' not in source:
@@ -191,6 +197,10 @@ static esp_err_t p4_twai_transmit_r79_v2(twai_handle_t h,const twai_message_t *m
 # so the RED boundary is a real accepted-stale-frame assertion, not compilation.
 if 'esp_err_t p4_twai_transmit_mux1_now_v2(' in source:
     fixture += function('esp_err_t p4_twai_transmit_mux1_now_v2(')
+    fixture += function('static esp_err_t p4_twai_transmit_idle_exception(')
+    fixture += function('esp_err_t p4_twai_transmit_restore_now_v2(')
+    fixture += '\n#include "hardcore_summon_pure.h"\n'
+    fixture += function('esp_err_t p4_twai_transmit_hardcore_echo_now_v2(')
 else:
     fixture += '''
 esp_err_t p4_twai_transmit_mux1_now_v2(twai_handle_t h,const twai_message_t *m) {
@@ -266,6 +276,34 @@ static void revokeRetryAtRequestIdentity(void) {
 static void admitDuringWait(void) { delayHook=NULL;assert(p4_twai_transmit_r79_v2(hookDriver,&priority,&guard)==ESP_OK); }
 int main(void) {
  twai_obj_t d,b;twai_hal_context_t h,hb;Queue q,r,qb,rb;
+ // A pause discards queued Party torque, preserves adjacent FIFO entries,
+ // and never revives an older entry even if Autosteer gives way to NOA.
+ twai_message_t torque={.identifier=0x370,.data_length_code=8};
+ for (int resumeBeforeDispatch=0;resumeBeforeDispatch<2;++resumeBeforeDispatch) {
+  init(&d,&h,&q,&r,P4_TWAI_PARTY_CONTROLLER);
+  init(&b,&hb,&qb,&rb,0);
+  assert(twai_transmit_v2(&d,&normal,0)==ESP_OK);
+  assert(twai_transmit_v2(&d,&torque,0)==ESP_OK);
+  assert(twai_transmit_v2(&d,&normal,0)==ESP_OK);
+  assert(q.n==2 && d.tx_msg_count==3);
+  p4_twai_set_party_370_pause(true);
+  assert(p4_twai_party_370_paused());
+  assert(twai_transmit_v2(&d,&torque,0)==ESP_ERR_INVALID_STATE);
+  assert(twai_transmit_v2(&b,&torque,0)==ESP_OK);
+  finish(&b);
+  if (resumeBeforeDispatch) p4_twai_set_party_370_pause(false);
+  finish(&d);
+  assert(h.n==2 && h.sent[1].header.id==normal.identifier);
+  assert(q.n==0 && d.tx_msg_count==1);
+  finish(&d);
+  assert(d.tx_msg_count==0);
+  if (!resumeBeforeDispatch)
+   assert(twai_transmit_v2(&d,&torque,0)==ESP_ERR_INVALID_STATE);
+  p4_twai_set_party_370_pause(false);
+  assert(twai_transmit_v2(&d,&torque,0)==ESP_OK);
+  assert(h.n==3 && h.sent[2].header.id==0x370);
+  finish(&d);
+ }
  // An origin tag is metadata, not an IMMEDIATE RX fence. Observe the real HAL
  // register-write boundary without assigning artificial time to RX reads.
  unsigned orderingCases=0;
